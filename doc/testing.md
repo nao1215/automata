@@ -12,6 +12,10 @@ Calendar tests preserve parameters, DATE/floating/UTC/TZID forms, repeated-value
 
 Retry tests retain seeded jitter sequences, caps, total-attempt limits, permanent-failure priority, and cumulative overflow. Filesystem tests cover path validation, content hash precedence, rename identities, ambiguous hardlinks, overwrites, operation masks, and stable ordering. No test expects the library to read a clock, watch files, or sleep.
 
+## Public API
+
+`test/public_api.txt` lists every public type, constructor, constant and function signature, written by `scripts/public_api.py` from `gleam export package-interface`. CI and `just public-api-check` fail when the API no longer matches the file, so a removed function, a changed signature or a new constructor shows up in review. After an intended change, run `just public-api-update` and commit the file.
+
 ## Generated properties and differential checks
 
 Metamon exercises state-machine determinism and parity, schedule behavior, retry decisions, and iCalendar round trips. Round-trip expectations respect documented normalization: typed TEXT line endings become LF when encoded, while stored values remain unchanged.

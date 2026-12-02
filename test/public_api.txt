@@ -1,0 +1,466 @@
+// Public API of automata, from `gleam export package-interface`.
+// Regenerate with `python3 scripts/public_api.py update` and review the diff:
+// a removed or changed line breaks callers, and so does a new constructor.
+
+module automata
+  type Automaton(a, b)
+    Automaton(initial_state: a, transition: fn(a, b) -> a, accepting: fn(a) -> Bool)
+  type Boundary
+    Inclusive(ValidDateTime)
+    Exclusive(ValidDateTime)
+  type Cron
+  type CronField
+    CronExpression
+    CronMinute
+    CronHour
+    CronDayOfMonth
+    CronMonth
+    CronDayOfWeek
+  type CronItem
+    CronExact(Int)
+    CronRange(Int, Int)
+    CronStep(CronStepBase, Int)
+  type CronOptions
+    CronOptions(minute: CronSelector, hour: CronSelector, day_of_month: CronSelector, month: CronSelector, day_of_week: CronSelector)
+  type CronParseError
+    CronParseInvalidExpression(value: String)
+    CronParseInvalidFieldCount(expected: Int, actual: Int)
+    CronParseUnsupportedSyntax(field: CronField, value: String)
+    CronParseRebootNotSupported(value: String)
+  type CronSelector
+    CronAny
+    CronValues(List(CronItem))
+  type CronStepBase
+    CronStepAny
+    CronStepExact(Int)
+    CronStepRange(Int, Int)
+  type CronValidationError
+    CronUnsupportedSyntax(field: CronField, value: String)
+    CronInvalidNumber(field: CronField, value: String)
+    CronInvalidAlias(field: CronField, value: String)
+    CronInvalidRange(field: CronField, value: String)
+    CronInvalidStep(field: CronField, value: String)
+    CronInvalidList(field: CronField, value: String)
+    CronOutOfRange(field: CronField, min: Int, max: Int, actual: Int)
+    CronImpossibleDate(day_of_month: String, month: String)
+  type DateTime
+    DateTime(date: gleam/time/calendar.Date, time: gleam/time/calendar.TimeOfDay)
+  type DateTimeError
+    InvalidDate(year: Int, month: Int, day: Int)
+    InvalidTime(hour: Int, minute: Int, second: Int, nanoseconds: Int)
+    DateTimeYearOutOfRange(year: Int)
+  type EndCondition
+    Forever
+    Count(Int)
+    Until(Until)
+  type Entry
+  type EntryKind
+    File
+    Directory
+    Symlink
+  type Event(a)
+    Event(id: String, occurred_at: ValidDateTime, source: Source, body: a, metadata: Metadata)
+  type EventBody
+    Scheduled(plan_id: String, fired_at: ValidDateTime, schedule_kind: ScheduleKind)
+    FileSystem(event: WatchEvent)
+    Manual(reason: gleam/option.Option(String), actor: gleam/option.Option(String))
+    Custom(kind: String, attributes: gleam/dict.Dict(String, String))
+  type FailureKind
+    Transient
+    Permanent
+  type FilesystemError
+    EmptyPath
+    PathContainsDotSegment(path: String, segment: String)
+    PathContainsNullByte(path: String)
+    UncPathNotSupported(path: String)
+    DuplicatePath(path: String)
+    NegativeEntryField(field: String, actual: Int)
+    EntryFieldOverflow(field: String, actual: Int)
+    EmptyOptionalField(field: String)
+    EmptyOps
+    RenamedFromWithoutRenameOp(path: String)
+  type Frequency
+    Secondly
+    Minutely
+    Hourly
+    Daily
+    Weekly
+    Monthly
+    Yearly
+  type GiveUpReason
+    PolicyDisallowsRetry
+    MaxAttemptsReached(attempts: Int, limit: Int)
+    PermanentFailureSignaled(at_attempt: Int)
+    DelayOverflow(at_attempt: Int)
+  type IcalAlarm
+  type IcalCalendar
+  type IcalEncodeError
+    IcalInvalidDateValue(property: String, value: DateTime, error: DateTimeError)
+    IcalYearNotRepresentable(property: String, year: Int)
+    IcalInvalidParameterValue(property: String, parameter: String, value: String)
+    IcalPhysicalNewline(logical_line: String)
+  type IcalError
+    IcalUnexpectedEnd(line: Int)
+    IcalMismatchedBlock(begin: String, end: String, line: Int)
+    IcalMalformedProperty(line: Int, raw: String)
+    IcalMalformedParameter(line: Int, raw: String)
+    IcalMissingVersion
+    IcalMissingProductId
+    IcalMissingComponentProperty(component: String, name: String)
+    IcalInvalidDateTime(name: String, raw: String)
+    IcalInvalidEscape(raw: String)
+    IcalInvalidInteger(name: String, raw: String)
+    IcalInvalidRRule(raw: String, error: RruleParseError)
+    IcalDuplicateRRule(component_uid: String)
+    IcalEmptyInputError
+  type IcalEvent
+  type IcalFreeBusy
+  type IcalJournal
+  type IcalParameter
+    IcalParameter(name: String, value: String)
+  type IcalRawCalendar
+    IcalRawCalendar(properties: List(IcalRawProperty), components: List(IcalRawComponent))
+  type IcalRawComponent
+    IcalRawComponent(kind: String, properties: List(IcalRawProperty), children: List(IcalRawComponent), begin_line: Int)
+  type IcalRawProperty
+    IcalRawProperty(name: String, parameters: List(IcalParameter), raw_value: String, line: Int)
+  type IcalTimezone
+  type IcalTimezoneRule
+    IcalTimezoneRule(dtstart: DateTime, tzoffsetfrom: String, tzoffsetto: String, rrule: gleam/option.Option(RawRRule), tzname: gleam/option.Option(String))
+  type IcalTodo
+  type IcalUnknownComponent
+    IcalUnknownComponent(kind: String, properties: List(IcalRawProperty), children: List(IcalRawComponent))
+  type IterStep
+    Yield(at: ValidDateTime, next: OccurrenceIterator)
+    Done
+  type Jitter
+    NoJitter
+    FullJitter
+    EqualJitter
+  type Metadata
+    Metadata(correlation_id: gleam/option.Option(String), causation_id: gleam/option.Option(String), trace_id: gleam/option.Option(String), attributes: gleam/dict.Dict(String, String))
+  type NormalizedPath
+  type OccurrenceIterator
+  type Op
+    Create
+    Write
+    Remove
+    Rename
+    Chmod
+  type RawCron
+    RawCron(minute: String, hour: String, day_of_month: String, month: String, day_of_week: String)
+  type RawRRule
+    RawRRule(parts: List(RawRulePart))
+  type RawRulePart
+    RawRulePart(name: String, value: String)
+  type RecurrenceOptions
+    RecurrenceOptions(frequency: Frequency, interval: Int, end_condition: EndCondition, by_day: gleam/option.Option(List(WeekdaySpecifier)), by_month: gleam/option.Option(List(Int)), by_month_day: gleam/option.Option(List(Int)), by_hour: gleam/option.Option(List(Int)), by_minute: gleam/option.Option(List(Int)))
+  type RecurrenceRule
+  type RetryContext
+  type RetryDecision
+    Retry(delay: gleam/time/duration.Duration, next: RetryContext)
+    GiveUp(reason: GiveUpReason)
+  type RetryError
+    NegativeDuration(seconds: Int, nanoseconds: Int)
+    FractionalMilliseconds(seconds: Int, nanoseconds: Int)
+    DurationOverflow(seconds: Int, nanoseconds: Int)
+    MaxAttemptsMustBePositive(actual: Int)
+    MultiplierMustBeAtLeastTwo(actual: Int)
+    InitialDelayMustBePositive(actual_milliseconds: Int)
+    CapMustNotBeLessThanInitial(cap_milliseconds: Int, initial_milliseconds: Int)
+  type RetryPolicy
+  type RruleParseError
+    RruleParseInvalidRule(value: String)
+    RruleParseInvalidPartSyntax(value: String)
+    RruleParseEmptyPart(value: String)
+  type RruleValidationError
+    RruleMissingPart(part: RulePart)
+    RruleDuplicatePart(part: RulePart)
+    RruleUnknownPart(name: String)
+    RruleUnsupportedPart(name: String)
+    RruleInvalidNumber(part: RulePart, value: String)
+    RruleInvalidPartValue(part: RulePart, value: String)
+    RruleInvalidList(part: RulePart, value: String)
+    RruleOutOfRange(part: RulePart, min: Int, max: Int, actual: Int)
+    RruleMustBePositive(part: RulePart, actual: Int)
+    RruleMutuallyExclusiveParts(left: RulePart, right: RulePart)
+    RruleNumericWeekdayRequiresMonthlyOrYearly(frequency: Frequency)
+    RruleImpossibleDate(by_month: String, by_month_day: String)
+    RruleIncompatibleFrequencyAndPart(frequency: Frequency, part: RulePart)
+    RruleUntilMissingZ(value: String)
+    RruleUntilMalformedDateTime(value: String)
+    RruleIntegerOutOfRange(part: RulePart, actual: Int)
+  type RulePart
+    FreqPart
+    IntervalPart
+    CountPart
+    UntilPart
+    ByDayPart
+    ByMonthPart
+    ByMonthDayPart
+    ByHourPart
+    ByMinutePart
+  type Schedule
+  type ScheduleError
+    EveryIntervalMustBePositive(actual: Int)
+    ScheduleSearchLimitReached(limit: Int)
+    ScheduleNumericOverflow
+  type ScheduleKind
+    CronSchedule
+    RRuleSchedule
+  type Snapshot
+  type Source
+    Source(kind: SourceKind, id: String, name: gleam/option.Option(String))
+  type SourceKind
+    ScheduleSource
+    FileSystemSource
+    ManualSource
+    WebhookSource
+    QueueSource
+    SignalSource
+    HttpSource
+    CloudEventSource
+    CustomSource(String)
+  type Until
+    UntilDate(gleam/time/calendar.Date)
+    UntilDateTime(DateTime)
+  type ValidDateTime
+  type WatchEvent
+  type WeekdaySpecifier
+    EveryWeekday(gleam/time/calendar.DayOfWeek)
+    NthWeekday(Int, gleam/time/calendar.DayOfWeek)
+  fn accepts(Automaton(a, b), List(b)) -> Bool
+  fn all_ops() -> gleam/set.Set(Op)
+  fn builtin_event(id: String, occurred_at: ValidDateTime, source_id: String, body: EventBody) -> Event(EventBody)
+  fn cron_new(CronOptions) -> Result(Cron, CronValidationError)
+  fn cron_options() -> CronOptions
+  fn cron_parse_raw(input: String) -> Result(RawCron, CronParseError)
+  fn cron_to_options(Cron) -> CronOptions
+  fn cron_to_string(spec: Cron) -> String
+  fn cron_validate(raw: RawCron) -> Result(Cron, CronValidationError)
+  fn datetime_to_string(ValidDateTime) -> String
+  fn datetime_validate(DateTime) -> Result(ValidDateTime, DateTimeError)
+  fn datetime_value(ValidDateTime) -> DateTime
+  fn diff_snapshots(Snapshot, Snapshot, observing: gleam/set.Set(Op)) -> List(WatchEvent)
+  fn entry_content_hash(entry: Entry) -> gleam/option.Option(String)
+  fn entry_directory(path: NormalizedPath, mtime: Int, mode: Int, file_id: gleam/option.Option(String)) -> Result(Entry, FilesystemError)
+  fn entry_file(path: NormalizedPath, size: Int, mtime: Int, mode: Int, content_hash: gleam/option.Option(String), file_id: gleam/option.Option(String)) -> Result(Entry, FilesystemError)
+  fn entry_file_id(entry: Entry) -> gleam/option.Option(String)
+  fn entry_kind(entry: Entry) -> EntryKind
+  fn entry_mode(entry: Entry) -> Int
+  fn entry_mtime(entry: Entry) -> Int
+  fn entry_path(entry: Entry) -> NormalizedPath
+  fn entry_size(entry: Entry) -> Int
+  fn entry_symlink(path: NormalizedPath, mtime: Int, mode: Int, file_id: gleam/option.Option(String)) -> Result(Entry, FilesystemError)
+  fn event_body_kind(EventBody) -> String
+  fn event_body_source_kind(EventBody) -> SourceKind
+  fn event_continue_from(parent: Event(a), id: String, occurred_at: ValidDateTime, source: Source, body: b) -> Event(b)
+  fn event_occurred_after(Event(a), after: ValidDateTime) -> Bool
+  fn event_occurred_before(Event(a), before: ValidDateTime) -> Bool
+  fn event_occurred_between(Event(a), from: ValidDateTime, until: ValidDateTime) -> Bool
+  fn filesystem_event(path: NormalizedPath, ops: gleam/set.Set(Op), renamed_from: gleam/option.Option(NormalizedPath)) -> Result(WatchEvent, FilesystemError)
+  fn filesystem_event_ops(event: WatchEvent) -> gleam/set.Set(Op)
+  fn filesystem_event_path(event: WatchEvent) -> NormalizedPath
+  fn filesystem_event_renamed_from(event: WatchEvent) -> gleam/option.Option(NormalizedPath)
+  fn filesystem_event_to_string(event: WatchEvent) -> String
+  fn ical_add_alarm(IcalEvent, IcalAlarm) -> IcalEvent
+  fn ical_add_alarm_attendee(IcalAlarm, String) -> IcalAlarm
+  fn ical_add_attendee(IcalEvent, String) -> IcalEvent
+  fn ical_add_category(IcalEvent, String) -> IcalEvent
+  fn ical_add_event(IcalCalendar, IcalEvent) -> IcalCalendar
+  fn ical_add_exdate(IcalEvent, DateTime) -> IcalEvent
+  fn ical_add_freebusy(IcalCalendar, IcalFreeBusy) -> IcalCalendar
+  fn ical_add_freebusy_attendee(IcalFreeBusy, String) -> IcalFreeBusy
+  fn ical_add_freebusy_period(IcalFreeBusy, String) -> IcalFreeBusy
+  fn ical_add_journal(IcalCalendar, IcalJournal) -> IcalCalendar
+  fn ical_add_journal_category(IcalJournal, String) -> IcalJournal
+  fn ical_add_rdate(IcalEvent, DateTime) -> IcalEvent
+  fn ical_add_timezone(IcalCalendar, IcalTimezone) -> IcalCalendar
+  fn ical_add_timezone_daylight(IcalTimezone, IcalTimezoneRule) -> IcalTimezone
+  fn ical_add_timezone_standard(IcalTimezone, IcalTimezoneRule) -> IcalTimezone
+  fn ical_add_todo(IcalCalendar, IcalTodo) -> IcalCalendar
+  fn ical_add_todo_alarm(IcalTodo, IcalAlarm) -> IcalTodo
+  fn ical_add_todo_category(IcalTodo, String) -> IcalTodo
+  fn ical_add_todo_exdate(IcalTodo, DateTime) -> IcalTodo
+  fn ical_add_todo_rdate(IcalTodo, DateTime) -> IcalTodo
+  fn ical_add_unknown_component(IcalCalendar, IcalUnknownComponent) -> IcalCalendar
+  fn ical_alarm_action(IcalAlarm) -> String
+  fn ical_alarm_attendees(IcalAlarm) -> List(String)
+  fn ical_alarm_description(IcalAlarm) -> gleam/option.Option(String)
+  fn ical_alarm_duration(IcalAlarm) -> gleam/option.Option(String)
+  fn ical_alarm_repeat(IcalAlarm) -> gleam/option.Option(Int)
+  fn ical_alarm_summary(IcalAlarm) -> gleam/option.Option(String)
+  fn ical_alarm_trigger(IcalAlarm) -> String
+  fn ical_alarm_x_properties(IcalAlarm) -> gleam/dict.Dict(String, String)
+  fn ical_calendar_x_properties(IcalCalendar) -> gleam/dict.Dict(String, String)
+  fn ical_calscale(IcalCalendar) -> gleam/option.Option(String)
+  fn ical_encode(IcalCalendar) -> Result(String, IcalEncodeError)
+  fn ical_event_alarms(IcalEvent) -> List(IcalAlarm)
+  fn ical_event_attendees(IcalEvent) -> List(String)
+  fn ical_event_categories(IcalEvent) -> List(String)
+  fn ical_event_created(IcalEvent) -> gleam/option.Option(DateTime)
+  fn ical_event_description(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_dtend(IcalEvent) -> gleam/option.Option(DateTime)
+  fn ical_event_dtend_tzid(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_dtstamp(IcalEvent) -> DateTime
+  fn ical_event_dtstart(IcalEvent) -> gleam/option.Option(DateTime)
+  fn ical_event_dtstart_tzid(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_duration(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_exdates(IcalEvent) -> List(DateTime)
+  fn ical_event_last_modified(IcalEvent) -> gleam/option.Option(DateTime)
+  fn ical_event_location(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_organizer(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_rdates(IcalEvent) -> List(DateTime)
+  fn ical_event_rrule(IcalEvent) -> gleam/option.Option(RawRRule)
+  fn ical_event_sequence(IcalEvent) -> Int
+  fn ical_event_status(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_summary(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_transparency(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_uid(IcalEvent) -> String
+  fn ical_event_url(IcalEvent) -> gleam/option.Option(String)
+  fn ical_event_x_properties(IcalEvent) -> gleam/dict.Dict(String, String)
+  fn ical_events(IcalCalendar) -> List(IcalEvent)
+  fn ical_freebusy(IcalCalendar) -> List(IcalFreeBusy)
+  fn ical_freebusy_attendees(IcalFreeBusy) -> List(String)
+  fn ical_freebusy_dtend(IcalFreeBusy) -> gleam/option.Option(DateTime)
+  fn ical_freebusy_dtstamp(IcalFreeBusy) -> DateTime
+  fn ical_freebusy_dtstart(IcalFreeBusy) -> gleam/option.Option(DateTime)
+  fn ical_freebusy_organizer(IcalFreeBusy) -> gleam/option.Option(String)
+  fn ical_freebusy_periods(IcalFreeBusy) -> List(String)
+  fn ical_freebusy_uid(IcalFreeBusy) -> String
+  fn ical_freebusy_x_properties(IcalFreeBusy) -> gleam/dict.Dict(String, String)
+  fn ical_journal_categories(IcalJournal) -> List(String)
+  fn ical_journal_description(IcalJournal) -> gleam/option.Option(String)
+  fn ical_journal_dtstamp(IcalJournal) -> DateTime
+  fn ical_journal_dtstart(IcalJournal) -> gleam/option.Option(DateTime)
+  fn ical_journal_status(IcalJournal) -> gleam/option.Option(String)
+  fn ical_journal_summary(IcalJournal) -> gleam/option.Option(String)
+  fn ical_journal_uid(IcalJournal) -> String
+  fn ical_journal_x_properties(IcalJournal) -> gleam/dict.Dict(String, String)
+  fn ical_journals(IcalCalendar) -> List(IcalJournal)
+  fn ical_method(IcalCalendar) -> gleam/option.Option(String)
+  fn ical_new_alarm(action: String, trigger: String) -> IcalAlarm
+  fn ical_new_calendar(version: String, prod_id: String) -> IcalCalendar
+  fn ical_new_event(uid: String, dtstamp: DateTime) -> IcalEvent
+  fn ical_new_freebusy(uid: String, dtstamp: DateTime) -> IcalFreeBusy
+  fn ical_new_journal(uid: String, dtstamp: DateTime) -> IcalJournal
+  fn ical_new_timezone(tzid: String) -> IcalTimezone
+  fn ical_new_todo(uid: String, dtstamp: DateTime) -> IcalTodo
+  fn ical_parse(String) -> Result(IcalCalendar, IcalError)
+  fn ical_parse_raw(String) -> Result(IcalRawCalendar, IcalError)
+  fn ical_product_id(IcalCalendar) -> String
+  fn ical_timezone_daylight(IcalTimezone) -> List(IcalTimezoneRule)
+  fn ical_timezone_last_modified(IcalTimezone) -> gleam/option.Option(DateTime)
+  fn ical_timezone_standard(IcalTimezone) -> List(IcalTimezoneRule)
+  fn ical_timezone_tzid(IcalTimezone) -> String
+  fn ical_timezone_tzurl(IcalTimezone) -> gleam/option.Option(String)
+  fn ical_timezone_x_properties(IcalTimezone) -> gleam/dict.Dict(String, String)
+  fn ical_timezones(IcalCalendar) -> List(IcalTimezone)
+  fn ical_todo_alarms(IcalTodo) -> List(IcalAlarm)
+  fn ical_todo_categories(IcalTodo) -> List(String)
+  fn ical_todo_completed(IcalTodo) -> gleam/option.Option(DateTime)
+  fn ical_todo_description(IcalTodo) -> gleam/option.Option(String)
+  fn ical_todo_dtstamp(IcalTodo) -> DateTime
+  fn ical_todo_dtstart(IcalTodo) -> gleam/option.Option(DateTime)
+  fn ical_todo_due(IcalTodo) -> gleam/option.Option(DateTime)
+  fn ical_todo_exdates(IcalTodo) -> List(DateTime)
+  fn ical_todo_percent_complete(IcalTodo) -> gleam/option.Option(Int)
+  fn ical_todo_priority(IcalTodo) -> gleam/option.Option(Int)
+  fn ical_todo_rdates(IcalTodo) -> List(DateTime)
+  fn ical_todo_rrule(IcalTodo) -> gleam/option.Option(RawRRule)
+  fn ical_todo_status(IcalTodo) -> gleam/option.Option(String)
+  fn ical_todo_summary(IcalTodo) -> gleam/option.Option(String)
+  fn ical_todo_uid(IcalTodo) -> String
+  fn ical_todo_x_properties(IcalTodo) -> gleam/dict.Dict(String, String)
+  fn ical_todos(IcalCalendar) -> List(IcalTodo)
+  fn ical_unknown_components(IcalCalendar) -> List(IcalUnknownComponent)
+  fn ical_validate(IcalRawCalendar) -> Result(IcalCalendar, IcalError)
+  fn ical_version(IcalCalendar) -> String
+  fn ical_with_alarm_description(IcalAlarm, String) -> IcalAlarm
+  fn ical_with_alarm_duration(IcalAlarm, String) -> IcalAlarm
+  fn ical_with_alarm_repeat(IcalAlarm, Int) -> IcalAlarm
+  fn ical_with_alarm_summary(IcalAlarm, String) -> IcalAlarm
+  fn ical_with_alarm_x_property(IcalAlarm, String, String) -> IcalAlarm
+  fn ical_with_calendar_x_property(IcalCalendar, String, String) -> IcalCalendar
+  fn ical_with_calscale(IcalCalendar, String) -> IcalCalendar
+  fn ical_with_created(IcalEvent, DateTime) -> IcalEvent
+  fn ical_with_description(IcalEvent, String) -> IcalEvent
+  fn ical_with_dtend(IcalEvent, DateTime) -> IcalEvent
+  fn ical_with_dtend_tzid(IcalEvent, String) -> IcalEvent
+  fn ical_with_dtstart(IcalEvent, DateTime) -> IcalEvent
+  fn ical_with_dtstart_tzid(IcalEvent, String) -> IcalEvent
+  fn ical_with_duration(IcalEvent, String) -> IcalEvent
+  fn ical_with_event_x_property(IcalEvent, String, String) -> IcalEvent
+  fn ical_with_freebusy_dtend(IcalFreeBusy, DateTime) -> IcalFreeBusy
+  fn ical_with_freebusy_dtstart(IcalFreeBusy, DateTime) -> IcalFreeBusy
+  fn ical_with_freebusy_organizer(IcalFreeBusy, String) -> IcalFreeBusy
+  fn ical_with_freebusy_x_property(IcalFreeBusy, String, String) -> IcalFreeBusy
+  fn ical_with_journal_description(IcalJournal, String) -> IcalJournal
+  fn ical_with_journal_dtstart(IcalJournal, DateTime) -> IcalJournal
+  fn ical_with_journal_status(IcalJournal, String) -> IcalJournal
+  fn ical_with_journal_summary(IcalJournal, String) -> IcalJournal
+  fn ical_with_journal_x_property(IcalJournal, String, String) -> IcalJournal
+  fn ical_with_last_modified(IcalEvent, DateTime) -> IcalEvent
+  fn ical_with_location(IcalEvent, String) -> IcalEvent
+  fn ical_with_method(IcalCalendar, String) -> IcalCalendar
+  fn ical_with_organizer(IcalEvent, String) -> IcalEvent
+  fn ical_with_rrule(IcalEvent, RawRRule) -> IcalEvent
+  fn ical_with_sequence(IcalEvent, Int) -> IcalEvent
+  fn ical_with_status(IcalEvent, String) -> IcalEvent
+  fn ical_with_summary(IcalEvent, String) -> IcalEvent
+  fn ical_with_timezone_last_modified(IcalTimezone, DateTime) -> IcalTimezone
+  fn ical_with_timezone_url(IcalTimezone, String) -> IcalTimezone
+  fn ical_with_timezone_x_property(IcalTimezone, String, String) -> IcalTimezone
+  fn ical_with_todo_completed(IcalTodo, DateTime) -> IcalTodo
+  fn ical_with_todo_description(IcalTodo, String) -> IcalTodo
+  fn ical_with_todo_dtstart(IcalTodo, DateTime) -> IcalTodo
+  fn ical_with_todo_due(IcalTodo, DateTime) -> IcalTodo
+  fn ical_with_todo_percent_complete(IcalTodo, Int) -> IcalTodo
+  fn ical_with_todo_priority(IcalTodo, Int) -> IcalTodo
+  fn ical_with_todo_rrule(IcalTodo, RawRRule) -> IcalTodo
+  fn ical_with_todo_status(IcalTodo, String) -> IcalTodo
+  fn ical_with_todo_summary(IcalTodo, String) -> IcalTodo
+  fn ical_with_todo_x_property(IcalTodo, String, String) -> IcalTodo
+  fn ical_with_transparency(IcalEvent, String) -> IcalEvent
+  fn ical_with_url(IcalEvent, String) -> IcalEvent
+  fn op_to_string(op: Op) -> String
+  fn ops_to_list(ops: gleam/set.Set(Op)) -> List(Op)
+  fn ops_to_string(ops: gleam/set.Set(Op)) -> String
+  fn path_is_absolute(path: NormalizedPath) -> Bool
+  fn path_normalize(path: String) -> Result(NormalizedPath, FilesystemError)
+  fn path_segments(path: NormalizedPath) -> List(String)
+  fn path_starts_with(path: NormalizedPath, prefix: NormalizedPath) -> Bool
+  fn path_to_string(path: NormalizedPath) -> String
+  fn retry_capped_exponential(initial: gleam/time/duration.Duration, multiplier: Int, cap: gleam/time/duration.Duration, max_attempts: Int) -> Result(RetryPolicy, RetryError)
+  fn retry_cumulative_delay(ctx: RetryContext) -> gleam/time/duration.Duration
+  fn retry_current_attempt(ctx: RetryContext) -> Int
+  fn retry_decide(ctx: RetryContext, failure: FailureKind) -> RetryDecision
+  fn retry_exponential(initial: gleam/time/duration.Duration, multiplier: Int, max_attempts: Int) -> Result(RetryPolicy, RetryError)
+  fn retry_fixed(delay: gleam/time/duration.Duration, max_attempts: Int) -> Result(RetryPolicy, RetryError)
+  fn retry_jitter(policy: RetryPolicy, jitter: Jitter) -> RetryPolicy
+  fn retry_no_retry() -> RetryPolicy
+  fn retry_policy(ctx: RetryContext) -> RetryPolicy
+  fn retry_start(policy: RetryPolicy, seed: Int) -> RetryContext
+  fn rrule_new(RecurrenceOptions) -> Result(RecurrenceRule, RruleValidationError)
+  fn rrule_options(Frequency) -> RecurrenceOptions
+  fn rrule_parse_raw(input: String) -> Result(RawRRule, RruleParseError)
+  fn rrule_to_options(RecurrenceRule) -> RecurrenceOptions
+  fn rrule_to_string(spec: RecurrenceRule) -> String
+  fn rrule_validate(raw: RawRRule) -> Result(RecurrenceRule, RruleValidationError)
+  fn run(Automaton(a, b), List(b)) -> a
+  fn schedule_every(interval_seconds: Int, anchor: ValidDateTime) -> Result(Schedule, ScheduleError)
+  fn schedule_from_cron(Cron) -> Schedule
+  fn schedule_from_rrule(RecurrenceRule, anchor: ValidDateTime) -> Schedule
+  fn schedule_iterator(Schedule, boundary: Boundary) -> Result(OccurrenceIterator, ScheduleError)
+  fn schedule_matches(Schedule, at: ValidDateTime) -> Result(Bool, ScheduleError)
+  fn schedule_next(Schedule, after: ValidDateTime) -> Result(gleam/option.Option(ValidDateTime), ScheduleError)
+  fn schedule_once(ValidDateTime) -> Schedule
+  fn schedule_step(OccurrenceIterator) -> Result(IterStep, ScheduleError)
+  fn snapshot_add(snapshot: Snapshot, entry: Entry) -> Result(Snapshot, FilesystemError)
+  fn snapshot_empty() -> Snapshot
+  fn snapshot_entries(snapshot: Snapshot) -> List(Entry)
+  fn snapshot_from_entries(entries: List(Entry)) -> Result(Snapshot, FilesystemError)
+  fn snapshot_get(snapshot: Snapshot, path: NormalizedPath) -> gleam/option.Option(Entry)
+  fn snapshot_size(snapshot: Snapshot) -> Int
+  fn source_kind_to_string(SourceKind) -> String
+  fn weekday_to_string(gleam/time/calendar.DayOfWeek) -> String
