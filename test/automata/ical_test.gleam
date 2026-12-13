@@ -1,4 +1,5 @@
 import automata as a
+import gleam/bit_array
 import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
@@ -368,7 +369,7 @@ pub fn emit_no_line_exceeds_75_octets_test() {
   let lines = string.split(encoded, "\r\n")
   list.each(lines, fn(line) {
     // 75 octet limit is on the raw bytes pre-CRLF; ASCII char count == bytes
-    case string.byte_size(line) > 75 {
+    case bit_array.byte_size(bit_array.from_string(line)) > 75 {
       True -> should.fail()
       False -> Nil
     }
@@ -506,7 +507,7 @@ pub fn fold_line_long_folds_test() {
   let folded = old_ical_emitter_fold_line(long)
   list.length(folded) |> { fn(n) { n > 1 } } |> should.equal(True)
   list.each(folded, fn(line) {
-    case string.byte_size(line) > 75 {
+    case bit_array.byte_size(bit_array.from_string(line)) > 75 {
       True -> should.fail()
       False -> Nil
     }

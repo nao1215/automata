@@ -1,4 +1,5 @@
 import automata as a
+import gleam/bit_array
 import gleam/list
 import gleam/option.{Some}
 import gleam/result
@@ -207,7 +208,10 @@ pub fn ical_fold_respects_octet_limit_test() {
     ),
     fn(input) {
       let lines = old_ical_emitter_fold_line(input)
-      assert list.filter(lines, fn(line) { string.byte_size(line) > 75 }) == []
+      assert list.filter(lines, fn(line) {
+          bit_array.byte_size(bit_array.from_string(line)) > 75
+        })
+        == []
     },
   )
 }
