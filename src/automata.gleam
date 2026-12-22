@@ -178,20 +178,12 @@ pub fn event_continue_from(
   source source: Source,
   body body: body,
 ) -> Event(body) {
-  let parent_meta = parent.metadata
-  let chained =
-    Metadata(
-      correlation_id: parent_meta.correlation_id,
-      causation_id: Some(parent.id),
-      trace_id: parent_meta.trace_id,
-      attributes: parent_meta.attributes,
-    )
   Event(
     id: id,
     occurred_at: occurred_at,
     source: source,
     body: body,
-    metadata: chained,
+    metadata: Metadata(..parent.metadata, causation_id: Some(parent.id)),
   )
 }
 
@@ -761,14 +753,13 @@ fn filesystem_diff_holds_file_id(
 fn filesystem_diff_group_by_file_id(
   entries: List(Entry),
 ) -> Dict(String, List(Entry)) {
-  list.fold(entries, dict.new(), fn(acc, e) {
-    case entry_file_id(entry: e) {
+  list.fold(entries, dict.new(), fn(acc, entry) {
+    case entry.file_id {
       None -> acc
       Some(id) ->
-        case dict.get(acc, id) {
-          Ok(existing) -> dict.insert(acc, id, [e, ..existing])
-          Error(Nil) -> dict.insert(acc, id, [e])
-        }
+        dict.upsert(acc, id, fn(existing) {
+          [entry, ..option.unwrap(existing, [])]
+        })
     }
   })
 }
@@ -999,44 +990,20 @@ pub opaque type NormalizedPath {
 pub fn path_normalize(
   path path: String,
 ) -> Result(NormalizedPath, FilesystemError) {
-  use _ <- result.try(filesystem_path_reject_empty(path))
-  use _ <- result.try(filesystem_path_reject_null_byte(path))
   let unified = string.replace(path, "\\", "/")
-  use _ <- result.try(filesystem_path_reject_unc_prefix(path, unified))
-  let raw_segments = string.split(unified, "/")
-  let segments = list.filter(raw_segments, fn(s) { s != "" })
-  use _ <- result.try(filesystem_path_validate_segments(path, segments))
-  Ok(filesystem_path_build(unified, segments))
-}
-
-fn filesystem_path_reject_empty(path: String) -> Result(Nil, FilesystemError) {
-  case path {
-    "" -> Error(EmptyPath)
-    _ -> Ok(Nil)
+  let is_unc =
+    string.starts_with(unified, "//") && !string.starts_with(unified, "///")
+  case path == "", string.contains(path, "\u{0000}"), is_unc {
+    True, _, _ -> Error(EmptyPath)
+    False, True, _ -> Error(PathContainsNullByte(path: path))
+    False, False, True -> Error(UncPathNotSupported(path: path))
+    False, False, False -> {
+      let segments =
+        string.split(unified, "/") |> list.filter(fn(s) { s != "" })
+      use Nil <- result.map(filesystem_path_validate_segments(path, segments))
+      filesystem_path_build(unified, segments)
+    }
   }
-}
-
-fn filesystem_path_reject_null_byte(
-  path: String,
-) -> Result(Nil, FilesystemError) {
-  case string.contains(path, "\u{0000}") {
-    True -> Error(PathContainsNullByte(path: path))
-    False -> Ok(Nil)
-  }
-}
-
-fn filesystem_path_reject_unc_prefix(
-  original: String,
-  unified: String,
-) -> Result(Nil, FilesystemError) {
-  case filesystem_path_is_unc_prefix(unified) {
-    True -> Error(UncPathNotSupported(path: original))
-    False -> Ok(Nil)
-  }
-}
-
-fn filesystem_path_is_unc_prefix(unified: String) -> Bool {
-  string.starts_with(unified, "//") && !string.starts_with(unified, "///")
 }
 
 /// Read the normalized path string.
@@ -1061,27 +1028,19 @@ pub fn path_starts_with(
   path path: NormalizedPath,
   prefix prefix: NormalizedPath,
 ) -> Bool {
-  case prefix.absolute == path.absolute {
-    False -> False
-    True -> filesystem_path_segments_start_with(path.segments, prefix.segments)
-  }
+  prefix.absolute == path.absolute
+  && filesystem_path_segments_start_with(path.segments, prefix.segments)
 }
 
 fn filesystem_path_segments_start_with(
   path: List(String),
   prefix: List(String),
 ) -> Bool {
-  case prefix {
-    [] -> True
-    [head_prefix, ..rest_prefix] ->
-      case path {
-        [] -> False
-        [head_path, ..rest_path] ->
-          case head_path == head_prefix {
-            False -> False
-            True -> filesystem_path_segments_start_with(rest_path, rest_prefix)
-          }
-      }
+  case prefix, path {
+    [], _ -> True
+    [expected, ..prefix], [segment, ..path] if segment == expected ->
+      filesystem_path_segments_start_with(path, prefix)
+    [_, ..], _ -> False
   }
 }
 
@@ -1089,78 +1048,19 @@ fn filesystem_path_validate_segments(
   original: String,
   segments: List(String),
 ) -> Result(Nil, FilesystemError) {
-  case segments {
-    [] -> Ok(Nil)
-    [head, ..rest] ->
-      case head {
-        "." -> Error(PathContainsDotSegment(path: original, segment: "."))
-        ".." -> Error(PathContainsDotSegment(path: original, segment: ".."))
-        _ -> filesystem_path_validate_segments(original, rest)
-      }
-  }
-}
-
-fn filesystem_path_starts_with_drive_letter(segments: List(String)) -> Bool {
-  case segments {
-    [first, ..] -> filesystem_path_is_drive_letter(first)
-    [] -> False
+  case list.find(segments, fn(s) { s == "." || s == ".." }) {
+    Ok(segment) -> Error(PathContainsDotSegment(path: original, segment:))
+    Error(Nil) -> Ok(Nil)
   }
 }
 
 fn filesystem_path_is_drive_letter(segment: String) -> Bool {
-  case segment {
-    "A:"
-    | "B:"
-    | "C:"
-    | "D:"
-    | "E:"
-    | "F:"
-    | "G:"
-    | "H:"
-    | "I:"
-    | "J:"
-    | "K:"
-    | "L:"
-    | "M:"
-    | "N:"
-    | "O:"
-    | "P:"
-    | "Q:"
-    | "R:"
-    | "S:"
-    | "T:"
-    | "U:"
-    | "V:"
-    | "W:"
-    | "X:"
-    | "Y:"
-    | "Z:" -> True
-    "a:"
-    | "b:"
-    | "c:"
-    | "d:"
-    | "e:"
-    | "f:"
-    | "g:"
-    | "h:"
-    | "i:"
-    | "j:"
-    | "k:"
-    | "l:"
-    | "m:"
-    | "n:"
-    | "o:"
-    | "p:"
-    | "q:"
-    | "r:"
-    | "s:"
-    | "t:"
-    | "u:"
-    | "v:"
-    | "w:"
-    | "x:"
-    | "y:"
-    | "z:" -> True
+  case string.to_graphemes(segment) {
+    [letter, ":"] ->
+      string.contains(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        letter,
+      )
     _ -> False
   }
 }
@@ -1169,16 +1069,17 @@ fn filesystem_path_build(
   unified: String,
   segments: List(String),
 ) -> NormalizedPath {
-  let joined = string.join(segments, "/")
-  let slash_prefix = string.starts_with(unified, "/")
-  let absolute =
-    slash_prefix || filesystem_path_starts_with_drive_letter(segments)
-  let value = case slash_prefix, joined {
-    True, "" -> "/"
-    True, _ -> "/" <> joined
-    False, _ -> joined
+  let rooted = string.starts_with(unified, "/")
+  let has_drive_letter = case segments {
+    [first, ..] -> filesystem_path_is_drive_letter(first)
+    [] -> False
   }
-  NormalizedPath(value: value, segments: segments, absolute: absolute)
+  let joined = string.join(segments, "/")
+  let value = case rooted {
+    True -> "/" <> joined
+    False -> joined
+  }
+  NormalizedPath(value:, segments:, absolute: rooted || has_drive_letter)
 }
 
 /// A filesystem create, content write, removal, rename, or mode change.
@@ -1227,7 +1128,7 @@ pub fn snapshot_empty() -> Snapshot {
 pub fn snapshot_from_entries(
   entries entries: List(Entry),
 ) -> Result(Snapshot, FilesystemError) {
-  filesystem_snapshot_insert_all(snapshot_empty(), entries)
+  list.try_fold(entries, snapshot_empty(), snapshot_add)
 }
 
 /// Add an entry to a snapshot, rejecting a path already present.
@@ -1288,20 +1189,6 @@ fn filesystem_snapshot_lookup_by_key(
   dict.get(snapshot.by_path, key) |> option.from_result
 }
 
-fn filesystem_snapshot_insert_all(
-  snapshot: Snapshot,
-  remaining: List(Entry),
-) -> Result(Snapshot, FilesystemError) {
-  case remaining {
-    [] -> Ok(snapshot)
-    [head, ..rest] ->
-      case snapshot_add(snapshot: snapshot, entry: head) {
-        Error(error) -> Error(error)
-        Ok(updated) -> filesystem_snapshot_insert_all(updated, rest)
-      }
-  }
-}
-
 /// A filesystem event with a nonempty operation set.
 ///
 /// An old path can be present only when Rename is included. Rename itself may omit the old path.
@@ -1336,20 +1223,12 @@ pub fn filesystem_event(
   ops ops: Set(Op),
   renamed_from from: Option(NormalizedPath),
 ) -> Result(WatchEvent, FilesystemError) {
-  case set.size(ops) == 0 {
-    True -> Error(EmptyOps)
-    False ->
-      case from {
-        None -> Ok(WatchEvent(path: path, ops: ops, renamed_from: None))
-        Some(_) ->
-          case set.contains(ops, Rename) {
-            False ->
-              Error(
-                RenamedFromWithoutRenameOp(path: path_to_string(path: path)),
-              )
-            True -> Ok(WatchEvent(path: path, ops: ops, renamed_from: from))
-          }
-      }
+  case set.is_empty(ops), from, set.contains(ops, Rename) {
+    True, _, _ -> Error(EmptyOps)
+    False, Some(_), False ->
+      Error(RenamedFromWithoutRenameOp(path: path_to_string(path: path)))
+    False, Some(_), True | False, None, _ ->
+      Ok(WatchEvent(path: path, ops: ops, renamed_from: from))
   }
 }
 
@@ -1955,46 +1834,11 @@ fn cron_parser_parse_nickname(
   value: String,
 ) -> Result(RawCron, CronParseError) {
   case string.lowercase(value) {
-    "@yearly" | "@annually" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "0",
-        day_of_month: "1",
-        month: "1",
-        day_of_week: "*",
-      ))
-    "@monthly" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "0",
-        day_of_month: "1",
-        month: "*",
-        day_of_week: "*",
-      ))
-    "@weekly" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "0",
-        day_of_month: "*",
-        month: "*",
-        day_of_week: "0",
-      ))
-    "@daily" | "@midnight" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "0",
-        day_of_month: "*",
-        month: "*",
-        day_of_week: "*",
-      ))
-    "@hourly" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "*",
-        day_of_month: "*",
-        month: "*",
-        day_of_week: "*",
-      ))
+    "@yearly" | "@annually" -> Ok(RawCron("0", "0", "1", "1", "*"))
+    "@monthly" -> Ok(RawCron("0", "0", "1", "*", "*"))
+    "@weekly" -> Ok(RawCron("0", "0", "*", "*", "0"))
+    "@daily" | "@midnight" -> Ok(RawCron("0", "0", "*", "*", "*"))
+    "@hourly" -> Ok(RawCron("0", "*", "*", "*", "*"))
     "@reboot" -> Error(CronParseRebootNotSupported(value: value))
     _ -> Error(CronParseUnsupportedSyntax(field: CronExpression, value: value))
   }
@@ -2528,64 +2372,24 @@ type PartialRecurrenceRule {
 pub fn rrule_validate(
   raw raw: RawRRule,
 ) -> Result(RecurrenceRule, RruleValidationError) {
-  rrule_validator_collect(raw.parts, rrule_validator_empty_partial_rule())
-}
-
-fn rrule_validator_from_parts(
-  frequency frequency: Frequency,
-  interval interval: Int,
-  end_condition end_condition: EndCondition,
-  by_day by_day: Option(List(WeekdaySpecifier)),
-  by_month by_month: Option(List(Int)),
-  by_month_day by_month_day: Option(List(Int)),
-  by_hour by_hour: Option(List(Int)),
-  by_minute by_minute: Option(List(Int)),
-) -> Result(RecurrenceRule, RruleValidationError) {
-  use _ <- result.try(case interval > 0 {
-    True -> Ok(Nil)
-    False -> Error(RruleMustBePositive(part: IntervalPart, actual: interval))
-  })
-  use _ <- result.try(rrule_validate_integer(IntervalPart, interval))
-  use _ <- result.try(rrule_validator_check_end_condition(end_condition))
-  use by_day <- result.try(rrule_validator_check_weekday_list(by_day))
-  use by_month <- result.try(rrule_validator_check_int_list(
-    ByMonthPart,
-    by_month,
-    1,
-    12,
-    False,
+  use partial <- result.try(list.try_fold(
+    raw.parts,
+    rrule_validator_empty_partial_rule(),
+    rrule_validator_apply_part,
   ))
-  use by_month_day <- result.try(rrule_validator_check_int_list(
-    ByMonthDayPart,
-    by_month_day,
-    -31,
-    31,
-    True,
+  use frequency <- result.try(option.to_result(
+    partial.frequency,
+    RruleMissingPart(part: FreqPart),
   ))
-  use by_hour <- result.try(rrule_validator_check_int_list(
-    ByHourPart,
-    by_hour,
-    0,
-    23,
-    False,
-  ))
-  use by_minute <- result.try(rrule_validator_check_int_list(
-    ByMinutePart,
-    by_minute,
-    0,
-    59,
-    False,
-  ))
-  rrule_validator_finalize(PartialRecurrenceRule(
-    frequency: Some(frequency),
-    interval: Some(interval),
-    end_condition:,
-    by_day:,
-    by_month:,
-    by_month_day:,
-    by_hour:,
-    by_minute:,
-    week_start_seen: False,
+  rrule_validator_validate_semantics(RecurrenceRule(
+    frequency:,
+    interval: option.unwrap(partial.interval, 1),
+    end_condition: partial.end_condition,
+    by_day: partial.by_day,
+    by_month: partial.by_month,
+    by_month_day: partial.by_month_day,
+    by_hour: partial.by_hour,
+    by_minute: partial.by_minute,
   ))
 }
 
@@ -2594,19 +2398,15 @@ fn rrule_validator_check_end_condition(
 ) -> Result(Nil, RruleValidationError) {
   case end_condition {
     Forever -> Ok(Nil)
-    Count(count) ->
-      case count > 0 {
-        True -> rrule_validate_integer(CountPart, count)
-        False -> Error(RruleMustBePositive(part: CountPart, actual: count))
-      }
+    Count(count) -> rrule_validator_check_positive(CountPart, count)
     Until(until) -> {
       // Same rule as for parsed text: UNTIL must be a real date with a
       // four-digit year.
       let #(date, time_ok) = case until {
         UntilDate(date) -> #(date, True)
-        UntilDateTime(datetime) -> #(
-          datetime.date,
-          internal_calendar_is_valid_datetime(datetime),
+        UntilDateTime(DateTime(date:, time:)) -> #(
+          date,
+          internal_calendar_is_valid_time(time),
         )
       }
       case
@@ -2624,6 +2424,17 @@ fn rrule_validator_check_end_condition(
           )
       }
     }
+  }
+}
+
+fn rrule_validator_check_positive(
+  part: RulePart,
+  value: Int,
+) -> Result(Nil, RruleValidationError) {
+  case value > 0, civil_integer_is_exact(value) {
+    False, _ -> Error(RruleMustBePositive(part: part, actual: value))
+    True, False -> Error(RruleIntegerOutOfRange(part, value))
+    True, True -> Ok(Nil)
   }
 }
 
@@ -2694,28 +2505,41 @@ fn rrule_validator_check_int(
 
 /// Render the validated rule as a canonical RRULE string.
 pub fn rrule_to_string(spec spec: RecurrenceRule) -> String {
-  let parts = ["FREQ=" <> rrule_validator_frequency_to_string(spec.frequency)]
-
-  let parts = case spec.end_condition {
-    Forever -> parts
-    Count(count) -> list.append(parts, ["COUNT=" <> int.to_string(count)])
-    Until(until) ->
-      list.append(parts, ["UNTIL=" <> rrule_validator_until_to_string(until)])
+  let end_condition = case spec.end_condition {
+    Forever -> None
+    Count(count) -> Some("COUNT=" <> int.to_string(count))
+    Until(until) -> Some("UNTIL=" <> rrule_validator_until_to_string(until))
   }
-
-  let parts = case spec.interval == 1 {
-    True -> parts
-    False -> list.append(parts, ["INTERVAL=" <> int.to_string(spec.interval)])
+  let interval = case spec.interval {
+    1 -> None
+    interval -> Some("INTERVAL=" <> int.to_string(interval))
   }
+  let part = rrule_validator_list_part
+  [
+    Some("FREQ=" <> rrule_validator_frequency_to_string(spec.frequency)),
+    end_condition,
+    interval,
+    rrule_validator_list_part(
+      "BYDAY",
+      spec.by_day,
+      rrule_validator_weekday_specifier_to_string,
+    ),
+    part("BYMONTH", spec.by_month, int.to_string),
+    part("BYMONTHDAY", spec.by_month_day, int.to_string),
+    part("BYHOUR", spec.by_hour, int.to_string),
+    part("BYMINUTE", spec.by_minute, int.to_string),
+  ]
+  |> option.values
+  |> string.join(with: ";")
+}
 
-  let parts = rrule_validator_append_weekday_part(parts, spec.by_day)
-  let parts = rrule_validator_append_int_part(parts, "BYMONTH", spec.by_month)
-  let parts =
-    rrule_validator_append_int_part(parts, "BYMONTHDAY", spec.by_month_day)
-  let parts = rrule_validator_append_int_part(parts, "BYHOUR", spec.by_hour)
-  let parts = rrule_validator_append_int_part(parts, "BYMINUTE", spec.by_minute)
-
-  string.join(parts, with: ";")
+fn rrule_validator_list_part(
+  name: String,
+  values: Option(List(a)),
+  to_string: fn(a) -> String,
+) -> Option(String) {
+  use values <- option.map(values)
+  name <> "=" <> string.join(list.map(values, to_string), with: ",")
 }
 
 fn rrule_validator_empty_partial_rule() -> PartialRecurrenceRule {
@@ -2732,25 +2556,11 @@ fn rrule_validator_empty_partial_rule() -> PartialRecurrenceRule {
   )
 }
 
-fn rrule_validator_collect(
-  parts: List(RawRulePart),
-  partial: PartialRecurrenceRule,
-) -> Result(RecurrenceRule, RruleValidationError) {
-  case parts {
-    [] -> rrule_validator_finalize(partial)
-    [RawRulePart(name:, value:), ..rest] ->
-      case rrule_validator_apply_part(name, value, partial) {
-        Ok(next) -> rrule_validator_collect(rest, next)
-        Error(error) -> Error(error)
-      }
-  }
-}
-
 fn rrule_validator_apply_part(
-  name: String,
-  value: String,
   partial: PartialRecurrenceRule,
+  part: RawRulePart,
 ) -> Result(PartialRecurrenceRule, RruleValidationError) {
+  let RawRulePart(name:, value:) = part
   case name {
     "FREQ" ->
       rrule_validator_set_optional(
@@ -2848,98 +2658,40 @@ fn rrule_validator_set_optional(
   part: RulePart,
   setter: fn(Option(a)) -> PartialRecurrenceRule,
 ) -> Result(PartialRecurrenceRule, RruleValidationError) {
-  case parsed {
-    Error(error) -> Error(error)
-    Ok(value) ->
-      case current {
-        None -> Ok(setter(Some(value)))
-        Some(_) -> Error(RruleDuplicatePart(part: part))
-      }
-  }
-}
-
-fn rrule_validator_finalize(
-  partial: PartialRecurrenceRule,
-) -> Result(RecurrenceRule, RruleValidationError) {
-  case partial.frequency {
-    None -> Error(RruleMissingPart(part: FreqPart))
-    Some(frequency) -> {
-      let spec =
-        RecurrenceRule(
-          frequency: frequency,
-          interval: case partial.interval {
-            None -> 1
-            Some(interval) -> interval
-          },
-          end_condition: partial.end_condition,
-          by_day: partial.by_day,
-          by_month: partial.by_month,
-          by_month_day: partial.by_month_day,
-          by_hour: partial.by_hour,
-          by_minute: partial.by_minute,
-        )
-
-      case rrule_validator_validate_semantics(spec) {
-        Ok(_) -> Ok(spec)
-        Error(error) -> Error(error)
-      }
-    }
+  use value <- result.try(parsed)
+  case current {
+    None -> Ok(setter(Some(value)))
+    Some(_) -> Error(RruleDuplicatePart(part: part))
   }
 }
 
 fn rrule_validator_validate_semantics(
   spec: RecurrenceRule,
-) -> Result(Nil, RruleValidationError) {
-  case rrule_validator_validate_frequency_compatibility(spec) {
-    Error(error) -> Error(error)
-    Ok(_) ->
-      case
-        rrule_validator_validate_weekday_ordinals(spec.frequency, spec.by_day)
-      {
-        Error(error) -> Error(error)
-        Ok(_) ->
-          case
-            rrule_validator_impossible_month_day(
-              spec.by_month,
-              spec.by_month_day,
-            )
-          {
-            True ->
-              Error(
-                RruleImpossibleDate(
-                  by_month: case spec.by_month {
-                    Some(values) -> rrule_validator_int_list_to_string(values)
-                    None -> "*"
-                  },
-                  by_month_day: case spec.by_month_day {
-                    Some(values) -> rrule_validator_int_list_to_string(values)
-                    None -> "*"
-                  },
-                ),
-              )
-            False -> Ok(Nil)
-          }
-      }
-  }
-}
-
-fn rrule_validator_validate_frequency_compatibility(
-  spec: RecurrenceRule,
-) -> Result(Nil, RruleValidationError) {
-  case spec.frequency, spec.by_month_day {
-    Weekly, Some(_) ->
+) -> Result(RecurrenceRule, RruleValidationError) {
+  use Nil <- result.try(case spec.frequency == Weekly, spec.by_month_day {
+    True, Some(_) ->
       Error(RruleIncompatibleFrequencyAndPart(
         frequency: Weekly,
         part: ByMonthDayPart,
       ))
-    Weekly, None
-    | Secondly, _
-    | Minutely, _
-    | Hourly, _
-    | Daily, _
-    | Monthly, _
-    | Yearly, _
-    -> Ok(Nil)
+    True, None | False, _ -> Ok(Nil)
+  })
+  use Nil <- result.try(rrule_validator_validate_weekday_ordinals(
+    spec.frequency,
+    spec.by_day,
+  ))
+  case rrule_validator_impossible_month_day(spec.by_month, spec.by_month_day) {
+    True -> {
+      let to_string = fn(values) {
+        option.map(values, rrule_validator_int_list_to_string)
+        |> option.unwrap("*")
+      }
+      Error(RruleImpossibleDate(
+        by_month: to_string(spec.by_month),
+        by_month_day: to_string(spec.by_month_day),
+      ))
+    }
+    False -> Ok(spec)
   }
 }
 
@@ -3004,16 +2756,13 @@ fn rrule_validator_parse_positive_int(
   value: String,
 ) -> Result(Int, RruleValidationError) {
   case parse_digits(value) {
-    Error(_) -> Error(RruleInvalidNumber(part, value))
+    Ok(0) -> Error(RruleMustBePositive(part, 0))
     Ok(number) ->
       case civil_integer_is_exact(number) {
+        True -> Ok(number)
         False -> Error(RruleInvalidNumber(part, value))
-        True ->
-          case number > 0 {
-            True -> Ok(number)
-            False -> Error(RruleMustBePositive(part, number))
-          }
       }
+    Error(Nil) -> Error(RruleInvalidNumber(part, value))
   }
 }
 
@@ -3060,16 +2809,17 @@ fn rrule_validator_parse_weekday_specifier(
   value: String,
 ) -> Result(WeekdaySpecifier, Nil) {
   let upper = string.uppercase(value)
-  let length = string.length(upper)
-  case length < 2 {
-    True -> Error(Nil)
-    False -> {
-      let prefix_length = length - 2
-      let prefix = string.slice(upper, 0, prefix_length)
-      let suffix = string.slice(upper, prefix_length, 2)
-      use weekday <- result.try(rrule_validator_parse_weekday(suffix))
-      rrule_weekday_ordinal(prefix, weekday)
-    }
+  let ordinal_text = string.drop_end(upper, 2)
+  use weekday <- result.try(
+    rrule_validator_parse_weekday(string.slice(upper, -2, 2)),
+  )
+  case ordinal_text {
+    "" -> Ok(EveryWeekday(weekday))
+    _ ->
+      case int.parse(ordinal_text) {
+        Error(Nil) | Ok(0) -> Error(Nil)
+        Ok(ordinal) -> Ok(NthWeekday(ordinal, weekday))
+      }
   }
 }
 
@@ -3168,37 +2918,6 @@ fn parse_digits(text: String) -> Result(Int, Nil) {
   }
 }
 
-fn rrule_validator_append_int_part(
-  parts: List(String),
-  name: String,
-  values: Option(List(Int)),
-) -> List(String) {
-  case values {
-    None -> parts
-    Some(items) ->
-      list.append(parts, [
-        name <> "=" <> rrule_validator_int_list_to_string(items),
-      ])
-  }
-}
-
-fn rrule_validator_append_weekday_part(
-  parts: List(String),
-  values: Option(List(WeekdaySpecifier)),
-) -> List(String) {
-  case values {
-    None -> parts
-    Some(items) ->
-      list.append(parts, [
-        "BYDAY="
-        <> string.join(
-          list.map(items, rrule_validator_weekday_specifier_to_string),
-          with: ",",
-        ),
-      ])
-  }
-}
-
 fn rrule_validator_weekday_specifier_to_string(
   specifier: WeekdaySpecifier,
 ) -> String {
@@ -3262,11 +2981,16 @@ pub type RruleParseError {
 pub fn rrule_parse_raw(
   input input: String,
 ) -> Result(RawRRule, RruleParseError) {
-  let trimmed = string.trim(input)
-
-  case trimmed {
+  case string.trim(input) {
     "" -> Error(RruleParseInvalidRule(value: input))
-    _ -> rrule_parser_parse_parts(rrule_parser_strip_prefix(trimmed))
+    trimmed -> {
+      let body = rrule_parser_strip_prefix(trimmed)
+      use parts <- result.try(
+        split_nonempty(body, on: ";")
+        |> result.replace_error(RruleParseInvalidRule(value: body)),
+      )
+      list.try_map(parts, rrule_parser_parse_part) |> result.map(RawRRule)
+    }
   }
 }
 
@@ -3277,35 +3001,15 @@ fn rrule_parser_strip_prefix(input: String) -> String {
   }
 }
 
-fn rrule_parser_parse_parts(body: String) -> Result(RawRRule, RruleParseError) {
-  use parts <- result.try(
-    split_nonempty(body, on: ";")
-    |> result.replace_error(RruleParseInvalidRule(value: body)),
-  )
-  rrule_parser_collect_parts(parts, [])
-}
-
-fn rrule_parser_collect_parts(
-  parts: List(String),
-  acc: List(RawRulePart),
-) -> Result(RawRRule, RruleParseError) {
-  case parts {
-    [] -> Ok(RawRRule(parts: list.reverse(acc)))
-    [part, ..rest] ->
-      case string.split_once(string.trim(part), on: "=") {
-        Error(_) -> Error(RruleParseInvalidPartSyntax(value: part))
-        Ok(#(name, value)) ->
-          case string.trim(name) == "" || string.trim(value) == "" {
-            True -> Error(RruleParseEmptyPart(value: part))
-            False ->
-              rrule_parser_collect_parts(rest, [
-                RawRulePart(
-                  name: string.uppercase(string.trim(name)),
-                  value: string.trim(value),
-                ),
-                ..acc
-              ])
-          }
+fn rrule_parser_parse_part(
+  part: String,
+) -> Result(RawRulePart, RruleParseError) {
+  case string.split_once(part, on: "=") {
+    Error(Nil) -> Error(RruleParseInvalidPartSyntax(value: part))
+    Ok(#(name, value)) ->
+      case string.trim(name), string.trim(value) {
+        "", _ | _, "" -> Error(RruleParseEmptyPart(value: part))
+        name, value -> Ok(RawRulePart(name: string.uppercase(name), value:))
       }
   }
 }
@@ -3324,15 +3028,11 @@ fn rrule_evaluator_day_matches(
 }
 
 fn rrule_evaluator_base_match(plan: RecurrencePlan, at: DateTime) -> Bool {
-  rrule_evaluator_aligned(plan, at)
-  && rrule_evaluator_day_matches(plan, at.date)
-  && list.any(plan.by_hour, fn(hour) { hour == at.time.hours })
-  && list.any(plan.by_minute, fn(minute) { minute == at.time.minutes })
-  && list.any(plan.seconds, fn(second) { second == at.time.seconds })
-}
-
-fn rrule_evaluator_aligned(plan: RecurrencePlan, at: DateTime) -> Bool {
   recurrence_period_remainder(plan, at) == 0
+  && rrule_evaluator_day_matches(plan, at.date)
+  && list.contains(plan.by_hour, at.time.hours)
+  && list.contains(plan.by_minute, at.time.minutes)
+  && list.contains(plan.seconds, at.time.seconds)
 }
 
 fn rrule_evaluator_month_day_matches(
@@ -4131,16 +3831,13 @@ fn ical_validator_do_unescape(
 ) -> Result(String, IcalError) {
   case graphemes {
     [] -> Ok(string.concat(list.reverse(acc)))
-    ["\\", second, ..rest] ->
-      case second {
-        "\\" -> ical_validator_do_unescape(rest, original, ["\\", ..acc])
-        "," -> ical_validator_do_unescape(rest, original, [",", ..acc])
-        ";" -> ical_validator_do_unescape(rest, original, [";", ..acc])
-        "n" -> ical_validator_do_unescape(rest, original, ["\n", ..acc])
-        "N" -> ical_validator_do_unescape(rest, original, ["\n", ..acc])
-        _ -> Error(IcalInvalidEscape(raw: original))
-      }
-    ["\\"] -> Error(IcalInvalidEscape(raw: original))
+    ["\\", "\\" as escaped, ..rest]
+    | ["\\", "," as escaped, ..rest]
+    | ["\\", ";" as escaped, ..rest] ->
+      ical_validator_do_unescape(rest, original, [escaped, ..acc])
+    ["\\", "n", ..rest] | ["\\", "N", ..rest] ->
+      ical_validator_do_unescape(rest, original, ["\n", ..acc])
+    ["\\", ..] -> Error(IcalInvalidEscape(raw: original))
     [first, ..rest] ->
       ical_validator_do_unescape(rest, original, [first, ..acc])
   }
@@ -6289,11 +5986,13 @@ pub type ScheduleKind {
 /// Return the stable kind label of a built-in event body.
 pub fn event_body_kind(body: EventBody) -> String {
   case body {
-    Scheduled(_, _, _) -> "scheduled"
-    FileSystem(event) ->
-      "file_system:" <> event_builtin_body_file_system_op_label(event)
-    Manual(_, _) -> "manual"
-    Custom(name, _) -> "custom:" <> name
+    Scheduled(..) -> "scheduled"
+    FileSystem(event) -> {
+      let labels = list.map(ops_to_list(ops: event.ops), op_to_string)
+      "file_system:" <> string.lowercase(string.join(labels, "+"))
+    }
+    Manual(..) -> "manual"
+    Custom(kind:, ..) -> "custom:" <> kind
   }
 }
 
@@ -6334,19 +6033,6 @@ pub fn event_body_source_kind(body: EventBody) -> SourceKind {
   }
 }
 
-fn event_builtin_body_file_system_op_label(event: WatchEvent) -> String {
-  event
-  |> filesystem_event_ops
-  |> ops_to_list
-  |> list.map(event_builtin_body_op_label)
-  |> string.join("+")
-}
-
-fn event_builtin_body_op_label(op: Op) -> String {
-  op_to_string(op: op)
-  |> string.lowercase
-}
-
 fn civil_time(
   hour hour: Int,
   minute minute: Int,
@@ -6382,30 +6068,23 @@ fn civil_time(
 pub fn datetime_validate(
   value: DateTime,
 ) -> Result(ValidDateTime, DateTimeError) {
-  let date = value.date
-  let time = value.time
-  case civil_integer_is_exact(date.year) {
-    False -> Error(DateTimeYearOutOfRange(date.year))
-    True ->
-      case calendar.is_valid_date(date) {
-        False ->
-          Error(InvalidDate(
-            date.year,
-            calendar.month_to_int(date.month),
-            date.day,
-          ))
-        True ->
-          case calendar.is_valid_time_of_day(time) && time.nanoseconds == 0 {
-            False ->
-              Error(InvalidTime(
-                time.hours,
-                time.minutes,
-                time.seconds,
-                time.nanoseconds,
-              ))
-            True -> Ok(ValidDateTime(value))
-          }
-      }
+  let DateTime(date:, time:) = value
+  case
+    civil_integer_is_exact(date.year),
+    calendar.is_valid_date(date),
+    internal_calendar_is_valid_time(time)
+  {
+    False, _, _ -> Error(DateTimeYearOutOfRange(date.year))
+    True, False, _ ->
+      Error(InvalidDate(date.year, calendar.month_to_int(date.month), date.day))
+    True, True, False ->
+      Error(InvalidTime(
+        time.hours,
+        time.minutes,
+        time.seconds,
+        time.nanoseconds,
+      ))
+    True, True, True -> Ok(ValidDateTime(value))
   }
 }
 
@@ -6555,16 +6234,40 @@ pub fn rrule_options(frequency: Frequency) -> RecurrenceOptions {
 pub fn rrule_new(
   options: RecurrenceOptions,
 ) -> Result(RecurrenceRule, RruleValidationError) {
-  rrule_validator_from_parts(
-    frequency: options.frequency,
-    interval: options.interval,
-    end_condition: options.end_condition,
-    by_day: options.by_day,
-    by_month: options.by_month,
-    by_month_day: options.by_month_day,
-    by_hour: options.by_hour,
-    by_minute: options.by_minute,
-  )
+  let RecurrenceOptions(
+    frequency:,
+    interval:,
+    end_condition:,
+    by_day:,
+    by_month:,
+    by_month_day:,
+    by_hour:,
+    by_minute:,
+  ) = options
+  let check_list = rrule_validator_check_int_list
+  use Nil <- result.try(rrule_validator_check_positive(IntervalPart, interval))
+  use Nil <- result.try(rrule_validator_check_end_condition(end_condition))
+  use by_day <- result.try(rrule_validator_check_weekday_list(by_day))
+  use by_month <- result.try(check_list(ByMonthPart, by_month, 1, 12, False))
+  use by_month_day <- result.try(check_list(
+    ByMonthDayPart,
+    by_month_day,
+    -31,
+    31,
+    True,
+  ))
+  use by_hour <- result.try(check_list(ByHourPart, by_hour, 0, 23, False))
+  use by_minute <- result.try(check_list(ByMinutePart, by_minute, 0, 59, False))
+  rrule_validator_validate_semantics(RecurrenceRule(
+    frequency:,
+    interval:,
+    end_condition:,
+    by_day:,
+    by_month:,
+    by_month_day:,
+    by_hour:,
+    by_minute:,
+  ))
 }
 
 /// Return the validated rule as ordinary recurrence options.
@@ -7654,16 +7357,6 @@ fn recurrence_inspect_day(
   }
 }
 
-fn rrule_validate_integer(
-  part: RulePart,
-  value: Int,
-) -> Result(Nil, RruleValidationError) {
-  case civil_integer_is_exact(value) {
-    True -> Ok(Nil)
-    False -> Error(RruleIntegerOutOfRange(part, value))
-  }
-}
-
 fn retry_admit_duration(value: duration.Duration) -> Result(Nil, RetryError) {
   let #(seconds, nanoseconds) = duration.to_seconds_and_nanoseconds(value)
   case seconds < 0 {
@@ -7788,22 +7481,6 @@ fn ical_timezone_rule_form(
         ical_validator_value_form("DTSTART", start.parameters, start.raw_value),
       )
     None -> forms
-  }
-}
-
-fn rrule_weekday_ordinal(
-  prefix: String,
-  weekday: calendar.DayOfWeek,
-) -> Result(WeekdaySpecifier, Nil) {
-  case prefix {
-    "" -> Ok(EveryWeekday(weekday))
-    _ -> {
-      use ordinal <- result.try(int.parse(prefix))
-      case ordinal == 0 {
-        True -> Error(Nil)
-        False -> Ok(NthWeekday(ordinal, weekday))
-      }
-    }
   }
 }
 
