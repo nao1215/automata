@@ -3596,377 +3596,129 @@ pub type IcalUnknownComponent {
 ///
 /// Check required properties and supported date, integer, escape, and RRULE syntax. RRULE values remain raw rules; this step does not validate them for scheduling. Keep DATE, floating, UTC, TZID, and parameter forms for later encoding. This is not a complete RFC conformance check.
 pub fn ical_validate(raw: IcalRawCalendar) -> Result(IcalCalendar, IcalError) {
-  let IcalRawCalendar(properties: properties, components: components) = raw
-  case ical_validator_find_value(properties, "VERSION") {
-    None -> Error(IcalMissingVersion)
-    Some(version_raw) ->
-      case ical_validator_find_value(properties, "PRODID") {
-        None -> Error(IcalMissingProductId)
-        Some(prod_raw) -> {
-          let method = ical_validator_find_value(properties, "METHOD")
-          let calscale = ical_validator_find_value(properties, "CALSCALE")
-          let x_props = ical_validator_collect_x_properties(properties)
-          {
-            use buckets <- result.try(ical_validator_classify_components(
-              components,
-            ))
+  let IcalRawCalendar(properties:, components:) = raw
+  use version <- result.try(
+    ical_validator_find_value(properties, "VERSION")
+    |> option.to_result(IcalMissingVersion),
+  )
+  use product_id <- result.try(
+    ical_validator_find_value(properties, "PRODID")
+    |> option.to_result(IcalMissingProductId),
+  )
+  let calendar =
+    IcalCalendar(
+      ..ical_new_calendar(version: version, prod_id: product_id),
+      method: ical_validator_find_value(properties, "METHOD"),
+      calscale: ical_validator_find_value(properties, "CALSCALE"),
+      x_properties: ical_validator_collect_x_properties(properties),
+      forms: ical_validator_forms_of(properties),
+    )
+  list.try_fold(components, calendar, ical_validator_add_component)
+}
 
-            let CalendarComponents(
-              events: ical_events,
-              todos: ical_todos,
-              journals: ical_journals,
-              freebusy: ical_freebusy,
-              timezones: ical_timezones,
-              unknowns: unknowns,
-            ) = buckets
-            Ok(IcalCalendar(
-              version: version_raw,
-              product_id: prod_raw,
-              method: method,
-              calscale: calscale,
-              events_rev: ical_events,
-              todos_rev: ical_todos,
-              journals_rev: ical_journals,
-              freebusy_rev: ical_freebusy,
-              timezones_rev: ical_timezones,
-              unknown_components_rev: unknowns,
-              x_properties: x_props,
-              forms: ical_validator_forms_of(properties),
-            ))
-          }
-        }
-      }
+fn ical_validator_add_component(
+  calendar: IcalCalendar,
+  component: IcalRawComponent,
+) -> Result(IcalCalendar, IcalError) {
+  case component.kind {
+    "VEVENT" ->
+      ical_validator_validate_event(component)
+      |> result.map(ical_add_event(calendar, _))
+    "VTODO" ->
+      ical_validator_validate_todo(component)
+      |> result.map(ical_add_todo(calendar, _))
+    "VJOURNAL" ->
+      ical_validator_validate_journal(component)
+      |> result.map(ical_add_journal(calendar, _))
+    "VFREEBUSY" ->
+      ical_validator_validate_freebusy(component)
+      |> result.map(ical_add_freebusy(calendar, _))
+    "VTIMEZONE" ->
+      ical_validator_validate_timezone(component)
+      |> result.map(ical_add_timezone(calendar, _))
+    kind ->
+      Ok(ical_add_unknown_component(
+        calendar,
+        IcalUnknownComponent(
+          kind:,
+          properties: component.properties,
+          children: component.children,
+        ),
+      ))
   }
 }
 
-type CalendarComponents {
-  CalendarComponents(
-    events: List(IcalEvent),
-    todos: List(IcalTodo),
-    journals: List(IcalJournal),
-    freebusy: List(IcalFreeBusy),
-    timezones: List(IcalTimezone),
-    unknowns: List(IcalUnknownComponent),
-  )
+fn ical_validator_required_value(
+  component: IcalRawComponent,
+  name: String,
+) -> Result(String, IcalError) {
+  ical_validator_find_value(component.properties, name)
+  |> option.to_result(IcalMissingComponentProperty(component.kind, name))
 }
 
-fn ical_validator_empty_buckets() -> CalendarComponents {
-  CalendarComponents(
-    events: [],
-    todos: [],
-    journals: [],
-    freebusy: [],
-    timezones: [],
-    unknowns: [],
-  )
-}
-
-fn ical_validator_classify_components(
-  components: List(IcalRawComponent),
-) -> Result(CalendarComponents, IcalError) {
-  // The buckets come out newest first, which is how `Calendar` stores
-  // its components.
-  ical_validator_do_classify(components, ical_validator_empty_buckets())
-}
-
-fn ical_validator_do_classify(
-  components: List(IcalRawComponent),
-  acc: CalendarComponents,
-) -> Result(CalendarComponents, IcalError) {
-  case components {
-    [] -> Ok(acc)
-    [first, ..rest] -> {
-      let IcalRawComponent(kind: kind, ..) = first
-      case kind {
-        "VEVENT" ->
-          case ical_validator_validate_event(first) {
-            Error(err) -> Error(err)
-            Ok(event) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, events: [event, ..acc.events]),
-              )
-          }
-        "VTODO" ->
-          case ical_validator_validate_todo(first) {
-            Error(err) -> Error(err)
-            Ok(todo_item) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, todos: [todo_item, ..acc.todos]),
-              )
-          }
-        "VJOURNAL" ->
-          case ical_validator_validate_journal(first) {
-            Error(err) -> Error(err)
-            Ok(j) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, journals: [j, ..acc.journals]),
-              )
-          }
-        "VFREEBUSY" ->
-          case ical_validator_validate_freebusy(first) {
-            Error(err) -> Error(err)
-            Ok(fb) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, freebusy: [fb, ..acc.freebusy]),
-              )
-          }
-        "VTIMEZONE" ->
-          case ical_validator_validate_timezone(first) {
-            Error(err) -> Error(err)
-            Ok(tz) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, timezones: [tz, ..acc.timezones]),
-              )
-          }
-        _ -> {
-          let IcalRawComponent(properties: props, children: children, ..) =
-            first
-          let unknown =
-            IcalUnknownComponent(
-              kind: kind,
-              properties: props,
-              children: children,
-            )
-          ical_validator_do_classify(
-            rest,
-            CalendarComponents(..acc, unknowns: [unknown, ..acc.unknowns]),
-          )
-        }
-      }
-    }
-  }
+fn ical_validator_required_dt(
+  component: IcalRawComponent,
+  name: String,
+) -> Result(DateTime, IcalError) {
+  use found <- result.try(ical_validator_find_dt(component.properties, name))
+  option.to_result(found, IcalMissingComponentProperty(component.kind, name))
 }
 
 fn ical_validator_validate_event(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalEvent, IcalError) {
-  let IcalRawComponent(properties: props, children: children, ..) = comp
-  case ical_validator_find_value(props, "UID") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VEVENT", name: "UID"))
-    Some(uid) ->
-      case ical_validator_find_dt(props, "DTSTAMP") {
-        Error(err) -> Error(err)
-        Ok(None) ->
-          Error(IcalMissingComponentProperty(
-            component: "VEVENT",
-            name: "DTSTAMP",
-          ))
-        Ok(Some(dtstamp)) ->
-          ical_validator_build_event_body(uid, dtstamp, props, children)
-      }
-  }
-}
-
-fn ical_validator_build_event_body(
-  uid: String,
-  dtstamp: DateTime,
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalEvent, IcalError) {
-  case ical_validator_find_dt(props, "DTSTART") {
-    Error(err) -> Error(err)
-    Ok(dtstart) -> {
-      let dtstart_tzid = ical_validator_find_tzid(props, "DTSTART")
-      case ical_validator_find_dt(props, "DTEND") {
-        Error(err) -> Error(err)
-        Ok(dtend) -> {
-          let dtend_tzid = ical_validator_find_tzid(props, "DTEND")
-          ical_validator_build_event_optional(
-            uid,
-            dtstamp,
-            dtstart,
-            dtstart_tzid,
-            dtend,
-            dtend_tzid,
-            props,
-            children,
-          )
-        }
-      }
-    }
-  }
-}
-
-fn ical_validator_build_event_optional(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  dtstart_tzid: Option(String),
-  dtend: Option(DateTime),
-  dtend_tzid: Option(String),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalEvent, IcalError) {
-  case
-    ical_validator_opt_unescape(ical_validator_find_value(props, "SUMMARY"))
-  {
-    Error(err) -> Error(err)
-    Ok(summary) ->
-      case
-        ical_validator_opt_unescape(ical_validator_find_value(
-          props,
-          "DESCRIPTION",
-        ))
-      {
-        Error(err) -> Error(err)
-        Ok(description) ->
-          case
-            ical_validator_opt_unescape(ical_validator_find_value(
-              props,
-              "LOCATION",
-            ))
-          {
-            Error(err) -> Error(err)
-            Ok(location) ->
-              ical_validator_build_event_rest(
-                uid,
-                dtstamp,
-                dtstart,
-                dtstart_tzid,
-                dtend,
-                dtend_tzid,
-                summary,
-                description,
-                location,
-                props,
-                children,
-              )
-          }
-      }
-  }
-}
-
-fn ical_validator_build_event_rest(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  dtstart_tzid: Option(String),
-  dtend: Option(DateTime),
-  dtend_tzid: Option(String),
-  summary: Option(String),
-  description: Option(String),
-  location: Option(String),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalEvent, IcalError) {
-  {
-    use categories_rev <- result.try(ical_validator_categories_of(props))
-    use sequence <- result.try(ical_validator_parse_sequence(props))
-    use created <- result.try(ical_validator_find_dt(props, "CREATED"))
-    use last_modified <- result.try(ical_validator_find_dt(
-      props,
-      "LAST-MODIFIED",
-    ))
-    use rrule_value <- result.try(ical_validator_parse_event_rrule(uid, props))
-    use rdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
-      props,
-      "RDATE",
-    ))
-    use exdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
-      props,
-      "EXDATE",
-    ))
-    ical_validator_finalize_event(
-      uid,
-      dtstamp,
-      dtstart,
-      dtstart_tzid,
-      dtend,
-      dtend_tzid,
-      summary,
-      description,
-      location,
-      categories_rev,
-      sequence,
-      created,
-      last_modified,
-      rrule_value,
-      rdates_rev,
-      exdates_rev,
-      props,
-      children,
-    )
-  }
-}
-
-fn ical_validator_finalize_event(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  dtstart_tzid: Option(String),
-  dtend: Option(DateTime),
-  dtend_tzid: Option(String),
-  summary: Option(String),
-  description: Option(String),
-  location: Option(String),
-  categories_rev: List(#(String, PropertyForm)),
-  sequence: Int,
-  created: Option(DateTime),
-  last_modified: Option(DateTime),
-  rrule_value: Option(RawRRule),
-  rdates_rev: List(#(DateTime, PropertyForm)),
-  exdates_rev: List(#(DateTime, PropertyForm)),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalEvent, IcalError) {
-  case ical_validator_collect_alarms(children) {
-    Error(err) -> Error(err)
-    Ok(alarms_rev) -> {
-      let duration = ical_validator_find_value(props, "DURATION")
-      let status = ical_validator_find_value(props, "STATUS")
-      let organizer = ical_validator_find_value(props, "ORGANIZER")
-      let url = ical_validator_find_value(props, "URL")
-      let transparency = ical_validator_find_value(props, "TRANSP")
-      let attendees_rev = ical_repeated_values(props, "ATTENDEE")
-      let x_props = ical_validator_collect_x_properties(props)
-      Ok(IcalEvent(
-        uid: uid,
-        dtstamp: dtstamp,
-        dtstart: dtstart,
-        dtstart_tzid: dtstart_tzid,
-        dtend: dtend,
-        dtend_tzid: dtend_tzid,
-        duration: duration,
-        summary: summary,
-        description: description,
-        location: location,
-        status: status,
-        organizer: organizer,
-        attendees_rev: attendees_rev,
-        categories_rev: categories_rev,
-        url: url,
-        created: created,
-        last_modified: last_modified,
-        sequence: sequence,
-        transparency: transparency,
-        rrule: rrule_value,
-        rdates_rev: rdates_rev,
-        exdates_rev: exdates_rev,
-        alarms_rev: alarms_rev,
-        x_properties: x_props,
-        forms: ical_validator_forms_of(props),
-      ))
-    }
-  }
-}
-
-fn ical_validator_parse_sequence(
-  props: List(IcalRawProperty),
-) -> Result(Int, IcalError) {
-  case ical_validator_find_value(props, "SEQUENCE") {
-    None -> Ok(0)
-    Some(raw) ->
-      case int.parse(raw) {
-        Ok(v) -> Ok(v)
-        Error(_) -> Error(IcalInvalidInteger(name: "SEQUENCE", raw: raw))
-      }
-  }
+  let props = component.properties
+  use uid <- result.try(ical_validator_required_value(component, "UID"))
+  use dtstamp <- result.try(ical_validator_required_dt(component, "DTSTAMP"))
+  use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
+  use dtend <- result.try(ical_validator_find_dt(props, "DTEND"))
+  use summary <- result.try(ical_validator_find_text(props, "SUMMARY"))
+  use description <- result.try(ical_validator_find_text(props, "DESCRIPTION"))
+  use location <- result.try(ical_validator_find_text(props, "LOCATION"))
+  use categories_rev <- result.try(ical_validator_categories_of(props))
+  use sequence <- result.try(ical_validator_parse_optional_int(
+    props,
+    "SEQUENCE",
+  ))
+  use created <- result.try(ical_validator_find_dt(props, "CREATED"))
+  use last_modified <- result.try(ical_validator_find_dt(props, "LAST-MODIFIED"))
+  use rrule <- result.try(ical_validator_parse_event_rrule(uid, props))
+  use rdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
+    props,
+    "RDATE",
+  ))
+  use exdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
+    props,
+    "EXDATE",
+  ))
+  use alarms_rev <- result.map(ical_validator_collect_alarms(component))
+  IcalEvent(
+    uid:,
+    dtstamp:,
+    dtstart:,
+    dtstart_tzid: ical_validator_find_tzid(props, "DTSTART"),
+    dtend:,
+    dtend_tzid: ical_validator_find_tzid(props, "DTEND"),
+    duration: ical_validator_find_value(props, "DURATION"),
+    summary:,
+    description:,
+    location:,
+    status: ical_validator_find_value(props, "STATUS"),
+    organizer: ical_validator_find_value(props, "ORGANIZER"),
+    attendees_rev: ical_repeated_values(props, "ATTENDEE"),
+    categories_rev:,
+    url: ical_validator_find_value(props, "URL"),
+    created:,
+    last_modified:,
+    sequence: option.unwrap(sequence, 0),
+    transparency: ical_validator_find_value(props, "TRANSP"),
+    rrule:,
+    rdates_rev:,
+    exdates_rev:,
+    alarms_rev:,
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 fn ical_validator_parse_event_rrule(
@@ -3976,531 +3728,210 @@ fn ical_validator_parse_event_rrule(
   case list.filter(props, fn(prop) { prop.name == "RRULE" }) {
     [] -> Ok(None)
     [IcalRawProperty(raw_value: raw, ..)] ->
-      case rrule_parse_raw(input: raw) {
-        Ok(parsed) -> Ok(Some(parsed))
-        Error(error) -> Error(IcalInvalidRRule(raw: raw, error: error))
-      }
+      rrule_parse_raw(input: raw)
+      |> result.map(Some)
+      |> result.map_error(IcalInvalidRRule(raw, _))
     [_, _, ..] -> Error(IcalDuplicateRRule(component_uid: uid))
   }
 }
 
 fn ical_validator_validate_todo(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalTodo, IcalError) {
-  let IcalRawComponent(properties: props, children: children, ..) = comp
-  case ical_validator_find_value(props, "UID") {
-    None -> Error(IcalMissingComponentProperty(component: "VTODO", name: "UID"))
-    Some(uid) ->
-      case ical_validator_find_dt(props, "DTSTAMP") {
-        Error(err) -> Error(err)
-        Ok(None) ->
-          Error(IcalMissingComponentProperty(
-            component: "VTODO",
-            name: "DTSTAMP",
-          ))
-        Ok(Some(dtstamp)) ->
-          ical_validator_build_todo_body(uid, dtstamp, props, children)
-      }
-  }
-}
-
-fn ical_validator_build_todo_body(
-  uid: String,
-  dtstamp: DateTime,
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalTodo, IcalError) {
-  case ical_validator_find_dt(props, "DTSTART") {
-    Error(err) -> Error(err)
-    Ok(dtstart) ->
-      case ical_validator_find_dt(props, "DUE") {
-        Error(err) -> Error(err)
-        Ok(due) ->
-          case ical_validator_find_dt(props, "COMPLETED") {
-            Error(err) -> Error(err)
-            Ok(completed) ->
-              ical_validator_build_todo_optionals(
-                uid,
-                dtstamp,
-                dtstart,
-                due,
-                completed,
-                props,
-                children,
-              )
-          }
-      }
-  }
-}
-
-fn ical_validator_build_todo_optionals(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  due: Option(DateTime),
-  completed: Option(DateTime),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalTodo, IcalError) {
-  case
-    ical_validator_opt_unescape(ical_validator_find_value(props, "SUMMARY"))
-  {
-    Error(err) -> Error(err)
-    Ok(summary) ->
-      case
-        ical_validator_opt_unescape(ical_validator_find_value(
-          props,
-          "DESCRIPTION",
-        ))
-      {
-        Error(err) -> Error(err)
-        Ok(description) ->
-          case ical_validator_categories_of(props) {
-            Error(err) -> Error(err)
-            Ok(categories_rev) ->
-              ical_validator_build_todo_numbers(
-                uid,
-                dtstamp,
-                dtstart,
-                due,
-                completed,
-                summary,
-                description,
-                categories_rev,
-                props,
-                children,
-              )
-          }
-      }
-  }
-}
-
-fn ical_validator_build_todo_numbers(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  due: Option(DateTime),
-  completed: Option(DateTime),
-  summary: Option(String),
-  description: Option(String),
-  categories_rev: List(#(String, PropertyForm)),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalTodo, IcalError) {
-  {
-    use percent_complete <- result.try(ical_validator_parse_optional_int(
-      props,
-      "PERCENT-COMPLETE",
-    ))
-    use priority <- result.try(ical_validator_parse_optional_int(
-      props,
-      "PRIORITY",
-    ))
-    use rrule_value <- result.try(ical_validator_parse_event_rrule(uid, props))
-    use rdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
-      props,
-      "RDATE",
-    ))
-    use exdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
-      props,
-      "EXDATE",
-    ))
-    ical_validator_finalize_todo(
-      uid,
-      dtstamp,
-      dtstart,
-      due,
-      completed,
-      summary,
-      description,
-      categories_rev,
-      percent_complete,
-      priority,
-      rrule_value,
-      rdates_rev,
-      exdates_rev,
-      props,
-      children,
-    )
-  }
-}
-
-fn ical_validator_finalize_todo(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  due: Option(DateTime),
-  completed: Option(DateTime),
-  summary: Option(String),
-  description: Option(String),
-  categories_rev: List(#(String, PropertyForm)),
-  percent_complete: Option(Int),
-  priority: Option(Int),
-  rrule_value: Option(RawRRule),
-  rdates_rev: List(#(DateTime, PropertyForm)),
-  exdates_rev: List(#(DateTime, PropertyForm)),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalTodo, IcalError) {
-  case ical_validator_collect_alarms(children) {
-    Error(err) -> Error(err)
-    Ok(alarms_rev) -> {
-      let status = ical_validator_find_value(props, "STATUS")
-      let x_props = ical_validator_collect_x_properties(props)
-      Ok(IcalTodo(
-        uid: uid,
-        dtstamp: dtstamp,
-        dtstart: dtstart,
-        due: due,
-        completed: completed,
-        summary: summary,
-        description: description,
-        status: status,
-        percent_complete: percent_complete,
-        priority: priority,
-        categories_rev: categories_rev,
-        rrule: rrule_value,
-        rdates_rev: rdates_rev,
-        exdates_rev: exdates_rev,
-        alarms_rev: alarms_rev,
-        x_properties: x_props,
-        forms: ical_validator_forms_of(props),
-      ))
-    }
-  }
+  let props = component.properties
+  use uid <- result.try(ical_validator_required_value(component, "UID"))
+  use dtstamp <- result.try(ical_validator_required_dt(component, "DTSTAMP"))
+  use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
+  use due <- result.try(ical_validator_find_dt(props, "DUE"))
+  use completed <- result.try(ical_validator_find_dt(props, "COMPLETED"))
+  use summary <- result.try(ical_validator_find_text(props, "SUMMARY"))
+  use description <- result.try(ical_validator_find_text(props, "DESCRIPTION"))
+  use categories_rev <- result.try(ical_validator_categories_of(props))
+  use percent_complete <- result.try(ical_validator_parse_optional_int(
+    props,
+    "PERCENT-COMPLETE",
+  ))
+  use priority <- result.try(ical_validator_parse_optional_int(
+    props,
+    "PRIORITY",
+  ))
+  use rrule <- result.try(ical_validator_parse_event_rrule(uid, props))
+  use rdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
+    props,
+    "RDATE",
+  ))
+  use exdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
+    props,
+    "EXDATE",
+  ))
+  use alarms_rev <- result.map(ical_validator_collect_alarms(component))
+  IcalTodo(
+    uid:,
+    dtstamp:,
+    dtstart:,
+    due:,
+    completed:,
+    summary:,
+    description:,
+    status: ical_validator_find_value(props, "STATUS"),
+    percent_complete:,
+    priority:,
+    categories_rev:,
+    rrule:,
+    rdates_rev:,
+    exdates_rev:,
+    alarms_rev:,
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 fn ical_validator_parse_optional_int(
   props: List(IcalRawProperty),
   name: String,
 ) -> Result(Option(Int), IcalError) {
-  case ical_validator_find_value(props, name) {
-    None -> Ok(None)
-    Some(raw) ->
-      case int.parse(raw) {
-        Ok(v) -> Ok(Some(v))
-        Error(_) -> Error(IcalInvalidInteger(name: name, raw: raw))
-      }
-  }
+  ical_validator_find_parsed(props, name, fn(raw) {
+    int.parse(raw)
+    |> result.replace_error(IcalInvalidInteger(name: name, raw: raw))
+  })
 }
 
 fn ical_validator_validate_journal(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalJournal, IcalError) {
-  let IcalRawComponent(properties: props, ..) = comp
-  case ical_validator_find_value(props, "UID") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VJOURNAL", name: "UID"))
-    Some(uid) ->
-      case ical_validator_find_dt(props, "DTSTAMP") {
-        Error(err) -> Error(err)
-        Ok(None) ->
-          Error(IcalMissingComponentProperty(
-            component: "VJOURNAL",
-            name: "DTSTAMP",
-          ))
-        Ok(Some(dtstamp)) ->
-          ical_validator_build_journal_body(uid, dtstamp, props)
-      }
-  }
-}
-
-fn ical_validator_build_journal_body(
-  uid: String,
-  dtstamp: DateTime,
-  props: List(IcalRawProperty),
-) -> Result(IcalJournal, IcalError) {
-  {
-    use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
-    use summary <- result.try(
-      ical_validator_opt_unescape(ical_validator_find_value(props, "SUMMARY")),
-    )
-    use description <- result.try(
-      ical_validator_opt_unescape(ical_validator_find_value(
-        props,
-        "DESCRIPTION",
-      )),
-    )
-    use categories_rev <- result.try(ical_validator_categories_of(props))
-
-    let status = ical_validator_find_value(props, "STATUS")
-    let x_props = ical_validator_collect_x_properties(props)
-    Ok(IcalJournal(
-      uid: uid,
-      dtstamp: dtstamp,
-      dtstart: dtstart,
-      summary: summary,
-      description: description,
-      status: status,
-      categories_rev: categories_rev,
-      x_properties: x_props,
-      forms: ical_validator_forms_of(props),
-    ))
-  }
+  let props = component.properties
+  use uid <- result.try(ical_validator_required_value(component, "UID"))
+  use dtstamp <- result.try(ical_validator_required_dt(component, "DTSTAMP"))
+  use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
+  use summary <- result.try(ical_validator_find_text(props, "SUMMARY"))
+  use description <- result.try(ical_validator_find_text(props, "DESCRIPTION"))
+  use categories_rev <- result.map(ical_validator_categories_of(props))
+  IcalJournal(
+    uid:,
+    dtstamp:,
+    dtstart:,
+    summary:,
+    description:,
+    status: ical_validator_find_value(props, "STATUS"),
+    categories_rev:,
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 fn ical_validator_validate_freebusy(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalFreeBusy, IcalError) {
-  let IcalRawComponent(properties: props, ..) = comp
-  case ical_validator_find_value(props, "UID") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VFREEBUSY", name: "UID"))
-    Some(uid) ->
-      case ical_validator_find_dt(props, "DTSTAMP") {
-        Error(err) -> Error(err)
-        Ok(None) ->
-          Error(IcalMissingComponentProperty(
-            component: "VFREEBUSY",
-            name: "DTSTAMP",
-          ))
-        Ok(Some(dtstamp)) ->
-          ical_validator_build_freebusy_body(uid, dtstamp, props)
-      }
-  }
-}
-
-fn ical_validator_build_freebusy_body(
-  uid: String,
-  dtstamp: DateTime,
-  props: List(IcalRawProperty),
-) -> Result(IcalFreeBusy, IcalError) {
-  case ical_validator_find_dt(props, "DTSTART") {
-    Error(err) -> Error(err)
-    Ok(dtstart) ->
-      case ical_validator_find_dt(props, "DTEND") {
-        Error(err) -> Error(err)
-        Ok(dtend) -> {
-          let organizer = ical_validator_find_value(props, "ORGANIZER")
-          let attendees_rev = ical_repeated_values(props, "ATTENDEE")
-          let periods = ical_repeated_values(props, "FREEBUSY")
-          let x_props = ical_validator_collect_x_properties(props)
-          Ok(IcalFreeBusy(
-            uid: uid,
-            dtstamp: dtstamp,
-            dtstart: dtstart,
-            dtend: dtend,
-            organizer: organizer,
-            attendees_rev: attendees_rev,
-            freebusy_periods_rev: periods,
-            x_properties: x_props,
-            forms: ical_validator_forms_of(props),
-          ))
-        }
-      }
-  }
+  let props = component.properties
+  use uid <- result.try(ical_validator_required_value(component, "UID"))
+  use dtstamp <- result.try(ical_validator_required_dt(component, "DTSTAMP"))
+  use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
+  use dtend <- result.map(ical_validator_find_dt(props, "DTEND"))
+  IcalFreeBusy(
+    uid:,
+    dtstamp:,
+    dtstart:,
+    dtend:,
+    organizer: ical_validator_find_value(props, "ORGANIZER"),
+    attendees_rev: ical_repeated_values(props, "ATTENDEE"),
+    freebusy_periods_rev: ical_repeated_values(props, "FREEBUSY"),
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 fn ical_validator_validate_timezone(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalTimezone, IcalError) {
-  let IcalRawComponent(properties: props, children: children, ..) = comp
-  case ical_validator_find_value(props, "TZID") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VTIMEZONE", name: "TZID"))
-    Some(tzid) -> {
-      use last_modified <- result.try(ical_validator_find_dt(
-        props,
-        "LAST-MODIFIED",
-      ))
-
-      let tzurl = ical_validator_find_value(props, "TZURL")
-      {
-        use #(standard_rev, daylight_rev) <- result.try(
-          ical_validator_classify_timezone_children(children),
-        )
-
-        let x_props = ical_validator_collect_x_properties(props)
-        Ok(IcalTimezone(
-          tzid: tzid,
-          last_modified: last_modified,
-          tzurl: tzurl,
-          standard_rev: standard_rev,
-          daylight_rev: daylight_rev,
-          x_properties: x_props,
-          forms: ical_validator_forms_of(props),
-        ))
-      }
-    }
-  }
+  let props = component.properties
+  use tzid <- result.try(ical_validator_required_value(component, "TZID"))
+  use last_modified <- result.try(ical_validator_find_dt(props, "LAST-MODIFIED"))
+  let timezone =
+    IcalTimezone(
+      ..ical_new_timezone(tzid: tzid),
+      last_modified:,
+      tzurl: ical_validator_find_value(props, "TZURL"),
+      x_properties: ical_validator_collect_x_properties(props),
+      forms: ical_validator_forms_of(props),
+    )
+  list.try_fold(component.children, timezone, ical_validator_add_tz_rule)
 }
 
-fn ical_validator_classify_timezone_children(
-  children: List(IcalRawComponent),
-) -> Result(
-  #(
-    List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-    List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-  ),
-  IcalError,
-) {
-  ical_validator_do_classify_tz_children(children, [], [])
-}
-
-fn ical_validator_do_classify_tz_children(
-  children: List(IcalRawComponent),
-  acc_std: List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-  acc_dst: List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-) -> Result(
-  #(
-    List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-    List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-  ),
-  IcalError,
-) {
-  case children {
-    [] -> Ok(#(acc_std, acc_dst))
-    [first, ..rest] -> {
-      let IcalRawComponent(kind: kind, ..) = first
-      case kind {
-        "STANDARD" ->
-          case ical_validator_validate_tz_rule(first) {
-            Error(err) -> Error(err)
-            Ok(rule) ->
-              ical_validator_do_classify_tz_children(
-                rest,
-                [#(rule, ical_timezone_rule_form(first)), ..acc_std],
-                acc_dst,
-              )
-          }
-        "DAYLIGHT" ->
-          case ical_validator_validate_tz_rule(first) {
-            Error(err) -> Error(err)
-            Ok(rule) ->
-              ical_validator_do_classify_tz_children(rest, acc_std, [
-                #(rule, ical_timezone_rule_form(first)),
-                ..acc_dst
-              ])
-          }
-        _ -> ical_validator_do_classify_tz_children(rest, acc_std, acc_dst)
-      }
+fn ical_validator_add_tz_rule(
+  timezone: IcalTimezone,
+  component: IcalRawComponent,
+) -> Result(IcalTimezone, IcalError) {
+  case component.kind {
+    "STANDARD" -> {
+      use rule <- result.map(ical_validator_validate_tz_rule(component))
+      IcalTimezone(..timezone, standard_rev: [rule, ..timezone.standard_rev])
     }
+    "DAYLIGHT" -> {
+      use rule <- result.map(ical_validator_validate_tz_rule(component))
+      IcalTimezone(..timezone, daylight_rev: [rule, ..timezone.daylight_rev])
+    }
+    _ -> Ok(timezone)
   }
 }
 
 fn ical_validator_validate_tz_rule(
-  comp: IcalRawComponent,
-) -> Result(IcalTimezoneRule, IcalError) {
-  let IcalRawComponent(properties: props, kind: kind, ..) = comp
-  case ical_validator_find_dt(props, "DTSTART") {
-    Error(err) -> Error(err)
-    Ok(None) ->
-      Error(IcalMissingComponentProperty(component: kind, name: "DTSTART"))
-    Ok(Some(dtstart)) ->
-      case ical_validator_find_value(props, "TZOFFSETFROM") {
-        None ->
-          Error(IcalMissingComponentProperty(
-            component: kind,
-            name: "TZOFFSETFROM",
-          ))
-        Some(from) ->
-          case ical_validator_find_value(props, "TZOFFSETTO") {
-            None ->
-              Error(IcalMissingComponentProperty(
-                component: kind,
-                name: "TZOFFSETTO",
-              ))
-            Some(to) -> {
-              use rrule_value <- result.try(ical_validator_parse_event_rrule(
-                kind,
-                props,
-              ))
-
-              let tzname = ical_validator_find_value(props, "TZNAME")
-              Ok(IcalTimezoneRule(
-                dtstart: dtstart,
-                tzoffsetfrom: from,
-                tzoffsetto: to,
-                rrule: rrule_value,
-                tzname: tzname,
-              ))
-            }
-          }
-      }
-  }
+  component: IcalRawComponent,
+) -> Result(#(IcalTimezoneRule, Dict(String, PropertyForm)), IcalError) {
+  let props = component.properties
+  use dtstart <- result.try(ical_validator_required_dt(component, "DTSTART"))
+  use tzoffsetfrom <- result.try(ical_validator_required_value(
+    component,
+    "TZOFFSETFROM",
+  ))
+  use tzoffsetto <- result.try(ical_validator_required_value(
+    component,
+    "TZOFFSETTO",
+  ))
+  use rrule <- result.map(ical_validator_parse_event_rrule(
+    component.kind,
+    props,
+  ))
+  #(
+    IcalTimezoneRule(
+      dtstart:,
+      tzoffsetfrom:,
+      tzoffsetto:,
+      rrule:,
+      tzname: ical_validator_find_value(props, "TZNAME"),
+    ),
+    ical_timezone_rule_form(component),
+  )
 }
 
 fn ical_validator_collect_alarms(
-  children: List(IcalRawComponent),
+  component: IcalRawComponent,
 ) -> Result(List(IcalAlarm), IcalError) {
-  ical_validator_do_collect_alarms(children, [])
-}
-
-fn ical_validator_do_collect_alarms(
-  children: List(IcalRawComponent),
-  acc: List(IcalAlarm),
-) -> Result(List(IcalAlarm), IcalError) {
-  case children {
-    [] -> Ok(acc)
-    [first, ..rest] -> {
-      let IcalRawComponent(kind: kind, ..) = first
-      case kind {
-        "VALARM" ->
-          case ical_validator_validate_alarm(first) {
-            Error(err) -> Error(err)
-            Ok(alarm) -> ical_validator_do_collect_alarms(rest, [alarm, ..acc])
-          }
-        _ -> ical_validator_do_collect_alarms(rest, acc)
-      }
-    }
-  }
+  component.children
+  |> list.filter(fn(child) { child.kind == "VALARM" })
+  |> list.try_map(ical_validator_validate_alarm)
+  |> result.map(list.reverse)
 }
 
 fn ical_validator_validate_alarm(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalAlarm, IcalError) {
-  let IcalRawComponent(properties: props, ..) = comp
-  case ical_validator_find_value(props, "ACTION") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VALARM", name: "ACTION"))
-    Some(action) ->
-      case ical_validator_find_value(props, "TRIGGER") {
-        None ->
-          Error(IcalMissingComponentProperty(
-            component: "VALARM",
-            name: "TRIGGER",
-          ))
-        Some(trigger) -> ical_validator_build_alarm_body(action, trigger, props)
-      }
-  }
-}
-
-fn ical_validator_build_alarm_body(
-  action: String,
-  trigger: String,
-  props: List(IcalRawProperty),
-) -> Result(IcalAlarm, IcalError) {
-  case
-    ical_validator_opt_unescape(ical_validator_find_value(props, "DESCRIPTION"))
-  {
-    Error(err) -> Error(err)
-    Ok(description) ->
-      case
-        ical_validator_opt_unescape(ical_validator_find_value(props, "SUMMARY"))
-      {
-        Error(err) -> Error(err)
-        Ok(summary) ->
-          case ical_validator_parse_optional_int(props, "REPEAT") {
-            Error(err) -> Error(err)
-            Ok(repeat) -> {
-              let duration = ical_validator_find_value(props, "DURATION")
-              let attendees_rev = ical_repeated_values(props, "ATTENDEE")
-              let x_props = ical_validator_collect_x_properties(props)
-              Ok(IcalAlarm(
-                action: action,
-                trigger: trigger,
-                description: description,
-                summary: summary,
-                repeat: repeat,
-                duration: duration,
-                attendees_rev: attendees_rev,
-                x_properties: x_props,
-                forms: ical_validator_forms_of(props),
-              ))
-            }
-          }
-      }
-  }
+  let props = component.properties
+  use action <- result.try(ical_validator_required_value(component, "ACTION"))
+  use trigger <- result.try(ical_validator_required_value(component, "TRIGGER"))
+  use description <- result.try(ical_validator_find_text(props, "DESCRIPTION"))
+  use summary <- result.try(ical_validator_find_text(props, "SUMMARY"))
+  use repeat <- result.map(ical_validator_parse_optional_int(props, "REPEAT"))
+  IcalAlarm(
+    action:,
+    trigger:,
+    description:,
+    summary:,
+    repeat:,
+    duration: ical_validator_find_value(props, "DURATION"),
+    attendees_rev: ical_repeated_values(props, "ATTENDEE"),
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 const ical_validator_date_properties = [
@@ -4615,34 +4046,34 @@ fn ical_validator_find_tzid(
   props: List(IcalRawProperty),
   name: String,
 ) -> Option(String) {
-  case ical_validator_find_prop(props, name) {
-    None -> None
-    Some(IcalRawProperty(parameters: params, ..)) ->
-      ical_validator_find_param(params, "TZID")
-  }
-}
-
-fn ical_validator_find_param(
-  params: List(IcalParameter),
-  name: String,
-) -> Option(String) {
-  case list.find(params, fn(p) { p.name == name }) {
-    Ok(IcalParameter(value: v, ..)) -> Some(v)
-    Error(Nil) -> None
-  }
+  use prop <- option.then(ical_validator_find_prop(props, name))
+  list.find(prop.parameters, fn(parameter) { parameter.name == "TZID" })
+  |> option.from_result
+  |> option.map(fn(parameter) { parameter.value })
 }
 
 fn ical_validator_find_dt(
   props: List(IcalRawProperty),
   name: String,
 ) -> Result(Option(DateTime), IcalError) {
+  ical_validator_find_parsed(props, name, ical_validator_parse_datetime(name, _))
+}
+
+fn ical_validator_find_text(
+  props: List(IcalRawProperty),
+  name: String,
+) -> Result(Option(String), IcalError) {
+  ical_validator_find_parsed(props, name, ical_validator_unescape_text)
+}
+
+fn ical_validator_find_parsed(
+  props: List(IcalRawProperty),
+  name: String,
+  parse: fn(String) -> Result(a, IcalError),
+) -> Result(Option(a), IcalError) {
   case ical_validator_find_value(props, name) {
     None -> Ok(None)
-    Some(raw) ->
-      case ical_validator_parse_datetime(name, raw) {
-        Ok(dt) -> Ok(Some(dt))
-        Error(err) -> Error(err)
-      }
+    Some(raw) -> parse(raw) |> result.map(Some)
   }
 }
 
@@ -4657,23 +4088,10 @@ fn ical_validator_collect_x_properties(
   })
 }
 
-fn ical_validator_opt_unescape(
-  value: Option(String),
-) -> Result(Option(String), IcalError) {
-  case value {
-    None -> Ok(None)
-    Some(raw) ->
-      case ical_validator_unescape_text(raw) {
-        Ok(s) -> Ok(Some(s))
-        Error(err) -> Error(err)
-      }
-  }
-}
-
 fn ical_validator_categories_of(
   props: List(IcalRawProperty),
 ) -> Result(List(#(String, PropertyForm)), IcalError) {
-  ical_repeated_parsed(props, "CATEGORIES", ical_validator_split_text_list, [])
+  ical_repeated_parsed(props, "CATEGORIES", ical_validator_split_text_list)
 }
 
 fn ical_validator_split_text_list(
@@ -4774,35 +4192,14 @@ fn ical_validator_parse_datetime_list_prop(
   props: List(IcalRawProperty),
   name: String,
 ) -> Result(List(#(DateTime, PropertyForm)), IcalError) {
-  ical_repeated_parsed(
-    props,
-    name,
-    ical_validator_parse_datetime_list(name, _),
-    [],
-  )
+  ical_repeated_parsed(props, name, ical_validator_parse_datetime_list(name, _))
 }
 
 fn ical_validator_parse_datetime_list(
   name: String,
   raw: String,
 ) -> Result(List(DateTime), IcalError) {
-  let parts = string.split(raw, ",")
-  ical_validator_do_parse_datetime_list(name, parts, [])
-}
-
-fn ical_validator_do_parse_datetime_list(
-  name: String,
-  parts: List(String),
-  acc: List(DateTime),
-) -> Result(List(DateTime), IcalError) {
-  case parts {
-    [] -> Ok(list.reverse(acc))
-    [first, ..rest] ->
-      case ical_validator_parse_datetime(name, first) {
-        Error(err) -> Error(err)
-        Ok(dt) -> ical_validator_do_parse_datetime_list(name, rest, [dt, ..acc])
-      }
-  }
+  string.split(raw, ",") |> list.try_map(ical_validator_parse_datetime(name, _))
 }
 
 /// Read VERSION from the calendar.
@@ -6873,41 +6270,11 @@ fn ical_emitter_utf8_byte_length(cp: UtfCodepoint) -> Int {
 ///
 /// Unfold continuation lines and retain property parameters, raw values, and line positions. Accept CRLF, LF, and bare CR physical line endings. Remove one leading BOM only; preserve U+FEFF elsewhere. Typed component requirements are checked separately by `ical_validate`.
 pub fn ical_parse_raw(input: String) -> Result(IcalRawCalendar, IcalError) {
-  use logical_lines <- result.try(
-    ical_lexer_unfold(input)
-    |> result.map_error(ical_parser_lex_error_to_parse_error),
-  )
-  use properties <- result.try(ical_parser_tokenize_all(logical_lines, []))
-  ical_parser_build_calendar(properties)
-}
-
-fn ical_parser_lex_error_to_parse_error(err: IcalLexError) -> IcalError {
-  case err {
-    EmptyIcalInput -> IcalEmptyInputError
-    MalformedIcalLine(line: ln, raw: raw) ->
-      IcalMalformedProperty(line: ln, raw: raw)
-    MalformedIcalParameter(line: ln, raw: raw) ->
-      IcalMalformedParameter(line: ln, raw: raw)
-  }
-}
-
-fn ical_parser_tokenize_all(
-  lines: List(LogicalLine),
-  acc: List(IcalRawProperty),
-) -> Result(List(IcalRawProperty), IcalError) {
-  case lines {
-    [] -> Ok(list.reverse(acc))
-    [first, ..rest] ->
-      case ical_lexer_tokenize_line(first) {
-        Error(err) -> Error(ical_parser_lex_error_to_parse_error(err))
-        Ok(prop) -> ical_parser_tokenize_all(rest, [prop, ..acc])
-      }
-  }
-}
-
-fn ical_parser_build_calendar(
-  properties: List(IcalRawProperty),
-) -> Result(IcalRawCalendar, IcalError) {
+  use logical_lines <- result.try(ical_lexer_unfold(input))
+  use properties <- result.try(list.try_map(
+    logical_lines,
+    ical_lexer_tokenize_line,
+  ))
   case properties {
     [] -> Error(IcalEmptyInputError)
     [first, ..rest] -> ical_parse_calendar_body(first, rest)
@@ -7007,33 +6374,17 @@ type LogicalLine {
   LogicalLine(text: String, line: Int)
 }
 
-type IcalLexError {
-  EmptyIcalInput
-  MalformedIcalLine(line: Int, raw: String)
-  MalformedIcalParameter(line: Int, raw: String)
-}
-
-fn ical_lexer_unfold(input: String) -> Result(List(LogicalLine), IcalLexError) {
-  case input {
-    "" -> Error(EmptyIcalInput)
-    _ -> {
-      let stripped = ical_lexer_strip_bom(input)
-      let normalized =
-        stripped
-        |> string.replace("\r\n", "\n")
-        |> string.replace("\r", "\n")
-      let physical_lines = string.split(normalized, "\n")
-      let folded = ical_lexer_fold_lines(physical_lines, 1, [])
-      let non_empty =
-        list.filter(folded, fn(line) {
-          let LogicalLine(text: text, ..) = line
-          text != ""
-        })
-      case non_empty {
-        [] -> Error(EmptyIcalInput)
-        _ -> Ok(non_empty)
-      }
-    }
+fn ical_lexer_unfold(input: String) -> Result(List(LogicalLine), IcalError) {
+  let lines =
+    ical_lexer_strip_bom(input)
+    |> string.replace("\r\n", "\n")
+    |> string.replace("\r", "\n")
+    |> string.split("\n")
+    |> ical_lexer_fold_lines(1, [])
+    |> list.filter(fn(line) { line.text != "" })
+  case lines {
+    [] -> Error(IcalEmptyInputError)
+    [_, ..] -> Ok(lines)
   }
 }
 
@@ -7054,121 +6405,84 @@ fn ical_lexer_fold_lines(
     [first, ..rest] -> {
       let is_continuation =
         string.starts_with(first, " ") || string.starts_with(first, "\t")
-      case is_continuation, acc {
-        True, [LogicalLine(text: prev_text, line: prev_ln), ..tail] -> {
-          let appended = prev_text <> string.drop_start(first, 1)
-          let new_acc = [LogicalLine(text: appended, line: prev_ln), ..tail]
-          ical_lexer_fold_lines(rest, current_line + 1, new_acc)
-        }
-        // 先頭が継続行の場合は仕様外だが、ロバストに新規行として扱う。
-        True, [] ->
-          ical_lexer_fold_lines(rest, current_line + 1, [
-            LogicalLine(text: first, line: current_line),
-            ..acc
-          ])
-        False, _ ->
-          ical_lexer_fold_lines(rest, current_line + 1, [
-            LogicalLine(text: first, line: current_line),
-            ..acc
-          ])
+      let acc = case is_continuation, acc {
+        True, [previous, ..tail] -> [
+          LogicalLine(
+            ..previous,
+            text: previous.text <> string.drop_start(first, 1),
+          ),
+          ..tail
+        ]
+        // A continuation with nothing before it is outside the RFC grammar;
+        // keep it as a line of its own.
+        True, [] | False, _ -> [
+          LogicalLine(text: first, line: current_line),
+          ..acc
+        ]
       }
+      ical_lexer_fold_lines(rest, current_line + 1, acc)
     }
   }
 }
 
 fn ical_lexer_tokenize_line(
   line: LogicalLine,
-) -> Result(IcalRawProperty, IcalLexError) {
-  let LogicalLine(text, line_number) = line
+) -> Result(IcalRawProperty, IcalError) {
+  let malformed = IcalMalformedProperty(line: line.line, raw: line.text)
   use #(head, raw_value) <- result.try(
-    ical_lexer_split_at_unquoted(string.to_graphemes(text), ":")
-    |> result.replace_error(MalformedIcalLine(line_number, text)),
+    ical_lexer_split_at_unquoted(line.text, ":")
+    |> result.replace_error(malformed),
   )
-  case ical_lexer_split_all_unquoted(string.to_graphemes(head), ";") {
+  case ical_lexer_split_all_unquoted(head, ";") {
     [name, ..parameters] if name != "" -> {
-      use parameters <- result.try(
-        ical_lexer_parse_parameters(parameters, line_number, []),
+      use parameters <- result.map(
+        list.try_map(parameters, ical_lexer_parse_parameter(_, line.line)),
       )
-      Ok(IcalRawProperty(
-        string.uppercase(name),
-        parameters,
-        raw_value,
-        line_number,
-      ))
+      IcalRawProperty(
+        name: string.uppercase(name),
+        parameters: list.flatten(parameters),
+        raw_value:,
+        line: line.line,
+      )
     }
-    _ -> Error(MalformedIcalLine(line_number, text))
-  }
-}
-
-fn ical_lexer_parse_parameters(
-  tokens: List(String),
-  ln: Int,
-  acc: List(IcalParameter),
-) -> Result(List(IcalParameter), IcalLexError) {
-  case tokens {
-    [] -> Ok(list.reverse(acc))
-    [first, ..rest] ->
-      case ical_lexer_parse_parameter(first, ln) {
-        Error(err) -> Error(err)
-        Ok(params) ->
-          ical_lexer_parse_parameters(
-            rest,
-            ln,
-            list.append(list.reverse(params), acc),
-          )
-      }
+    _ -> Error(malformed)
   }
 }
 
 fn ical_lexer_parse_parameter(
   raw: String,
-  ln: Int,
-) -> Result(List(IcalParameter), IcalLexError) {
-  let graphemes = string.to_graphemes(raw)
-  case ical_lexer_split_at_unquoted(graphemes, "=") {
-    Error(_) -> Error(MalformedIcalParameter(line: ln, raw: raw))
+  line: Int,
+) -> Result(List(IcalParameter), IcalError) {
+  let malformed = IcalMalformedParameter(line: line, raw: raw)
+  case ical_lexer_split_at_unquoted(raw, "=") {
+    Error(Nil) | Ok(#("", _)) -> Error(malformed)
     Ok(#(name, value)) ->
-      case name, value {
-        "", _ -> Error(MalformedIcalParameter(line: ln, raw: raw))
-        _, _ ->
-          ical_lexer_split_all_unquoted(string.to_graphemes(value), ",")
-          |> list.try_map(fn(item) {
-            ical_lexer_strip_dquotes(item, raw, ln)
-            |> result.map(fn(stripped) {
-              IcalParameter(name: string.uppercase(name), value: stripped)
-            })
-          })
-      }
+      ical_lexer_split_all_unquoted(value, ",")
+      |> list.try_map(fn(item) {
+        use value <- result.map(ical_lexer_strip_dquotes(item))
+        IcalParameter(name: string.uppercase(name), value:)
+      })
+      |> result.replace_error(malformed)
   }
 }
 
-fn ical_lexer_strip_dquotes(
-  value: String,
-  raw: String,
-  ln: Int,
-) -> Result(String, IcalLexError) {
-  let starts = string.starts_with(value, "\"")
-  let ends = string.ends_with(value, "\"")
-  case starts, ends {
-    True, True -> {
-      // 両端 quote。長さ 1 の場合は中身が空文字列 (というか不正) なので空扱い。
-      let dropped_start = string.drop_start(value, 1)
-      let stripped = string.drop_end(dropped_start, 1)
-      Ok(stripped)
-    }
+fn ical_lexer_strip_dquotes(value: String) -> Result(String, Nil) {
+  case string.starts_with(value, "\""), string.ends_with(value, "\"") {
+    // A lone quote is both the first and the last character, and becomes empty.
+    True, True -> Ok(value |> string.drop_start(1) |> string.drop_end(1))
     False, False -> Ok(value)
-    _, _ -> Error(MalformedIcalParameter(line: ln, raw: raw))
+    True, False | False, True -> Error(Nil)
   }
 }
 
 fn ical_lexer_split_at_unquoted(
-  graphemes: List(String),
+  text: String,
   separator: String,
 ) -> Result(#(String, String), Nil) {
-  ical_lexer_do_split_at_unquoted(graphemes, separator, False, [])
+  ical_lexer_split_at_loop(string.to_graphemes(text), separator, False, [])
 }
 
-fn ical_lexer_do_split_at_unquoted(
+fn ical_lexer_split_at_loop(
   graphemes: List(String),
   separator: String,
   in_quote: Bool,
@@ -7176,37 +6490,33 @@ fn ical_lexer_do_split_at_unquoted(
 ) -> Result(#(String, String), Nil) {
   case graphemes {
     [] -> Error(Nil)
-    [g, ..rest] ->
-      case g, in_quote {
-        "\"", _ ->
-          ical_lexer_do_split_at_unquoted(rest, separator, !in_quote, [g, ..acc])
-        _, False ->
-          case g == separator {
-            True -> {
-              let head = string.concat(list.reverse(acc))
-              let tail = string.concat(rest)
-              Ok(#(head, tail))
-            }
-            False ->
-              ical_lexer_do_split_at_unquoted(rest, separator, in_quote, [
-                g,
-                ..acc
-              ])
-          }
-        _, True ->
-          ical_lexer_do_split_at_unquoted(rest, separator, in_quote, [g, ..acc])
-      }
+    [grapheme, ..rest] if grapheme == separator && !in_quote ->
+      Ok(#(string.concat(list.reverse(acc)), string.concat(rest)))
+    [grapheme, ..rest] ->
+      ical_lexer_split_at_loop(
+        rest,
+        separator,
+        ical_lexer_quote_state(in_quote, after: grapheme),
+        [grapheme, ..acc],
+      )
+  }
+}
+
+fn ical_lexer_quote_state(in_quote: Bool, after grapheme: String) -> Bool {
+  case grapheme {
+    "\"" -> !in_quote
+    _ -> in_quote
   }
 }
 
 fn ical_lexer_split_all_unquoted(
-  graphemes: List(String),
+  text: String,
   separator: String,
 ) -> List(String) {
-  ical_lexer_do_split_all_unquoted(graphemes, separator, False, [], [])
+  ical_lexer_split_all_loop(string.to_graphemes(text), separator, False, [], [])
 }
 
-fn ical_lexer_do_split_all_unquoted(
+fn ical_lexer_split_all_loop(
   graphemes: List(String),
   separator: String,
   in_quote: Bool,
@@ -7214,47 +6524,20 @@ fn ical_lexer_do_split_all_unquoted(
   acc: List(String),
 ) -> List(String) {
   case graphemes {
-    [] -> {
-      let last = string.concat(list.reverse(current))
-      list.reverse([last, ..acc])
-    }
-    [g, ..rest] ->
-      case g, in_quote {
-        "\"", _ ->
-          ical_lexer_do_split_all_unquoted(
-            rest,
-            separator,
-            !in_quote,
-            [g, ..current],
-            acc,
-          )
-        _, False ->
-          case g == separator {
-            True -> {
-              let token = string.concat(list.reverse(current))
-              ical_lexer_do_split_all_unquoted(rest, separator, in_quote, [], [
-                token,
-                ..acc
-              ])
-            }
-            False ->
-              ical_lexer_do_split_all_unquoted(
-                rest,
-                separator,
-                in_quote,
-                [g, ..current],
-                acc,
-              )
-          }
-        _, True ->
-          ical_lexer_do_split_all_unquoted(
-            rest,
-            separator,
-            in_quote,
-            [g, ..current],
-            acc,
-          )
-      }
+    [] -> list.reverse([string.concat(list.reverse(current)), ..acc])
+    [grapheme, ..rest] if grapheme == separator && !in_quote ->
+      ical_lexer_split_all_loop(rest, separator, in_quote, [], [
+        string.concat(list.reverse(current)),
+        ..acc
+      ])
+    [grapheme, ..rest] ->
+      ical_lexer_split_all_loop(
+        rest,
+        separator,
+        ical_lexer_quote_state(in_quote, after: grapheme),
+        [grapheme, ..current],
+        acc,
+      )
   }
 }
 
@@ -8670,43 +7953,26 @@ fn ical_repeated_values(
   props: List(IcalRawProperty),
   name: String,
 ) -> List(#(String, PropertyForm)) {
-  list.fold(props, [], fn(values, property) {
-    case property.name == name {
-      False -> values
-      True -> [
-        #(
-          property.raw_value,
-          PropertyForm(
-            ..ical_validator_utc_form,
-            parameters: property.parameters,
-          ),
-        ),
-        ..values
-      ]
-    }
+  props
+  |> list.filter(fn(prop) { prop.name == name })
+  |> list.map(fn(prop) {
+    #(
+      prop.raw_value,
+      PropertyForm(..ical_validator_utc_form, parameters: prop.parameters),
+    )
   })
+  |> list.reverse
 }
 
 fn ical_repeated_parsed(
   props: List(IcalRawProperty),
   name: String,
   parse: fn(String) -> Result(List(a), IcalError),
-  values: List(#(a, PropertyForm)),
 ) -> Result(List(#(a, PropertyForm)), IcalError) {
-  case props {
-    [] -> Ok(values)
-    [property, ..rest] if property.name != name ->
-      ical_repeated_parsed(rest, name, parse, values)
-    [property, ..rest] ->
-      case ical_parse_repeated_property(property, parse) {
-        Error(error) -> Error(error)
-        Ok(pairs) -> {
-          let values =
-            list.fold(pairs, values, fn(values, pair) { [pair, ..values] })
-          ical_repeated_parsed(rest, name, parse, values)
-        }
-      }
-  }
+  props
+  |> list.filter(fn(prop) { prop.name == name })
+  |> list.try_map(ical_parse_repeated_property(_, parse))
+  |> result.map(fn(pairs) { pairs |> list.flatten |> list.reverse })
 }
 
 fn ical_repeated_in_order(values_rev: List(#(a, form))) -> List(a) {
