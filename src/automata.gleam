@@ -195,7 +195,7 @@ pub fn event_continue_from(
   )
 }
 
-const retry_max_safe_milliseconds: Int = 9_007_199_254_740_991
+const max_safe_integer: Int = 9_007_199_254_740_991
 
 /// Whether the failed operation may be retried. Permanent failures stop before policy and attempt-limit checks.
 pub type FailureKind {
@@ -362,24 +362,9 @@ pub fn retry_jitter(
 ) -> RetryPolicy {
   case policy {
     NoRetry -> NoRetry
-    Fixed(delay: d, max_attempts: m, jitter: _) ->
-      Fixed(delay: d, max_attempts: m, jitter: jitter)
-    Exponential(initial: i, multiplier: mu, max_attempts: m, jitter: _) ->
-      Exponential(initial: i, multiplier: mu, max_attempts: m, jitter: jitter)
-    CappedExponential(
-      initial: i,
-      multiplier: mu,
-      cap: c,
-      max_attempts: m,
-      jitter: _,
-    ) ->
-      CappedExponential(
-        initial: i,
-        multiplier: mu,
-        cap: c,
-        max_attempts: m,
-        jitter: jitter,
-      )
+    Fixed(..) -> Fixed(..policy, jitter:)
+    Exponential(..) -> Exponential(..policy, jitter:)
+    CappedExponential(..) -> CappedExponential(..policy, jitter:)
   }
 }
 
@@ -427,24 +412,30 @@ pub fn retry_decide(
   ctx ctx: RetryContext,
   failure failure: FailureKind,
 ) -> RetryDecision {
-  let next_attempt = ctx.attempt + 1
   case failure {
     Permanent ->
-      GiveUp(reason: PermanentFailureSignaled(at_attempt: next_attempt))
+      GiveUp(reason: PermanentFailureSignaled(at_attempt: ctx.attempt + 1))
     Transient ->
       case ctx.policy {
         NoRetry -> GiveUp(reason: PolicyDisallowsRetry)
-        Fixed(delay: d, max_attempts: m, jitter: j) ->
-          retry_decide_fixed(ctx, d, m, j, next_attempt)
-        Exponential(initial: i, multiplier: mu, max_attempts: m, jitter: j) ->
-          retry_decide_exponential(ctx, i, mu, None, m, j, next_attempt)
-        CappedExponential(
-          initial: i,
-          multiplier: mu,
-          cap: c,
-          max_attempts: m,
-          jitter: j,
-        ) -> retry_decide_exponential(ctx, i, mu, Some(c), m, j, next_attempt)
+        Fixed(delay:, max_attempts:, jitter:) ->
+          retry_decide_transient(ctx, max_attempts, jitter, fn(_) {
+            Ok(retry_duration_milliseconds(duration: delay))
+          })
+        Exponential(initial:, multiplier:, max_attempts:, jitter:) ->
+          retry_decide_transient(
+            ctx,
+            max_attempts,
+            jitter,
+            retry_exponential_delay(initial, multiplier, None, _),
+          )
+        CappedExponential(initial:, multiplier:, cap:, max_attempts:, jitter:) ->
+          retry_decide_transient(
+            ctx,
+            max_attempts,
+            jitter,
+            retry_exponential_delay(initial, multiplier, Some(cap), _),
+          )
       }
   }
 }
@@ -454,93 +445,51 @@ fn retry_validate_exponential_params(
   multiplier: Int,
   max_attempts: Int,
 ) -> Result(Nil, RetryError) {
-  case retry_duration_milliseconds(duration: initial) <= 0 {
+  let initial_ms = retry_duration_milliseconds(duration: initial)
+  case initial_ms <= 0, multiplier < 2, max_attempts <= 0 {
+    True, _, _ -> Error(InitialDelayMustBePositive(initial_ms))
+    False, True, _ -> Error(MultiplierMustBeAtLeastTwo(multiplier))
+    False, False, True -> Error(MaxAttemptsMustBePositive(max_attempts))
+    False, False, False -> Ok(Nil)
+  }
+}
+
+// `base_delay` receives the attempt that just failed, counted from one, and
+// returns milliseconds or an overflow.
+fn retry_decide_transient(
+  context: RetryContext,
+  max_attempts: Int,
+  jitter: Jitter,
+  base_delay: fn(Int) -> Result(Int, Nil),
+) -> RetryDecision {
+  let attempt = context.attempt + 1
+  case attempt >= max_attempts {
     True ->
-      Error(
-        InitialDelayMustBePositive(
-          actual_milliseconds: retry_duration_milliseconds(duration: initial),
-        ),
-      )
+      GiveUp(reason: MaxAttemptsReached(attempts: attempt, limit: max_attempts))
     False ->
-      case multiplier < 2 {
-        True -> Error(MultiplierMustBeAtLeastTwo(actual: multiplier))
-        False ->
-          case max_attempts <= 0 {
-            True -> Error(MaxAttemptsMustBePositive(actual: max_attempts))
-            False -> Ok(Nil)
-          }
+      case base_delay(attempt) {
+        Error(Nil) -> GiveUp(reason: DelayOverflow(at_attempt: attempt))
+        Ok(base_ms) -> {
+          let #(final_ms, next_prng) =
+            retry_apply_jitter(base_ms, jitter, context.prng)
+          retry_finish_decision(context, final_ms, attempt, next_prng)
+        }
       }
   }
 }
 
-fn retry_decide_fixed(
-  ctx: RetryContext,
-  delay: duration.Duration,
-  max_attempts: Int,
-  jitter: Jitter,
-  next_attempt: Int,
-) -> RetryDecision {
-  case next_attempt >= max_attempts {
-    True ->
-      GiveUp(reason: MaxAttemptsReached(
-        attempts: next_attempt,
-        limit: max_attempts,
-      ))
-    False -> {
-      let base_ms = retry_duration_milliseconds(duration: delay)
-      let #(final_ms, next_prng) = retry_apply_jitter(base_ms, jitter, ctx.prng)
-      retry_finish_decision(ctx, final_ms, next_attempt, next_prng)
-    }
-  }
-}
-
-fn retry_decide_exponential(
-  ctx: RetryContext,
+fn retry_exponential_delay(
   initial: duration.Duration,
   multiplier: Int,
   cap: Option(duration.Duration),
-  max_attempts: Int,
-  jitter: Jitter,
-  next_attempt: Int,
-) -> RetryDecision {
-  case next_attempt >= max_attempts {
-    True ->
-      GiveUp(reason: MaxAttemptsReached(
-        attempts: next_attempt,
-        limit: max_attempts,
-      ))
-    False -> {
-      let initial_ms = retry_duration_milliseconds(duration: initial)
-      let cap_ms = case cap {
-        Some(c) -> Some(retry_duration_milliseconds(duration: c))
-        None -> None
-      }
-      case
-        retry_compute_exponential_base(
-          initial_ms,
-          multiplier,
-          next_attempt,
-          cap_ms,
-        )
-      {
-        Error(Nil) -> GiveUp(reason: DelayOverflow(at_attempt: next_attempt))
-        Ok(base_ms) -> {
-          let #(final_ms, next_prng) =
-            retry_apply_jitter(base_ms, jitter, ctx.prng)
-          retry_finish_decision(ctx, final_ms, next_attempt, next_prng)
-        }
-      }
-    }
-  }
-}
-
-fn retry_compute_exponential_base(
-  initial_ms: Int,
-  multiplier: Int,
-  next_attempt: Int,
-  cap_ms: Option(Int),
+  attempt: Int,
 ) -> Result(Int, Nil) {
-  retry_exponential_step(initial_ms, multiplier, next_attempt - 1, cap_ms)
+  retry_exponential_step(
+    retry_duration_milliseconds(duration: initial),
+    multiplier,
+    attempt - 1,
+    option.map(cap, retry_duration_milliseconds),
+  )
 }
 
 fn retry_exponential_step(
@@ -549,59 +498,20 @@ fn retry_exponential_step(
   remaining_steps: Int,
   cap_ms: Option(Int),
 ) -> Result(Int, Nil) {
-  case remaining_steps <= 0 {
-    True ->
-      case cap_ms {
-        Some(c) ->
-          case current > c {
-            True -> Ok(c)
-            False -> Ok(current)
-          }
-        None -> Ok(current)
-      }
-    False ->
-      case cap_ms {
-        Some(c) ->
-          case current >= c {
-            True -> Ok(c)
-            False ->
-              retry_advance_or_overflow(
-                current,
-                multiplier,
-                remaining_steps,
-                cap_ms,
-              )
-          }
-        None ->
-          retry_advance_or_overflow(
-            current,
+  case cap_ms {
+    Some(cap) if current >= cap -> Ok(cap)
+    Some(_) | None ->
+      case remaining_steps <= 0, current > max_safe_integer / multiplier {
+        True, _ -> Ok(current)
+        False, True -> option.to_result(cap_ms, Nil)
+        False, False ->
+          retry_exponential_step(
+            current * multiplier,
             multiplier,
-            remaining_steps,
+            remaining_steps - 1,
             cap_ms,
           )
       }
-  }
-}
-
-fn retry_advance_or_overflow(
-  current: Int,
-  multiplier: Int,
-  remaining_steps: Int,
-  cap_ms: Option(Int),
-) -> Result(Int, Nil) {
-  case current > retry_max_safe_milliseconds / multiplier {
-    True ->
-      case cap_ms {
-        Some(c) -> Ok(c)
-        None -> Error(Nil)
-      }
-    False ->
-      retry_exponential_step(
-        current * multiplier,
-        multiplier,
-        remaining_steps - 1,
-        cap_ms,
-      )
   }
 }
 
@@ -648,7 +558,7 @@ fn retry_finish_decision(
   next_prng: prng.PrngState,
 ) -> RetryDecision {
   let prev_cum = retry_duration_milliseconds(duration: ctx.cumulative_delay)
-  case final_ms > retry_max_safe_milliseconds - prev_cum {
+  case final_ms > max_safe_integer - prev_cum {
     True -> GiveUp(reason: DelayOverflow(at_attempt: next_attempt))
     False -> {
       let new_cum = duration.milliseconds(prev_cum + final_ms)
@@ -712,11 +622,9 @@ fn filesystem_diff_ops_for_modification(old: Entry, new: Entry) -> Set(Op) {
 }
 
 fn filesystem_diff_content_changed(old: Entry, new: Entry) -> Bool {
-  case filesystem_entry_entries_have_both_hashes(a: old, b: new) {
-    True -> !filesystem_entry_entries_content_hash_equal(a: old, b: new)
-    False ->
-      entry_size(entry: old) != entry_size(entry: new)
-      || entry_mtime(entry: old) != entry_mtime(entry: new)
+  case old.content_hash, new.content_hash {
+    Some(old_hash), Some(new_hash) -> old_hash != new_hash
+    Some(_), None | None, _ -> old.size != new.size || old.mtime != new.mtime
   }
 }
 
@@ -913,8 +821,6 @@ fn filesystem_op_canonical_order() -> List(Op) {
   [Create, Write, Remove, Rename, Chmod]
 }
 
-const fsevent_entry_max_safe_int: Int = 9_007_199_254_740_991
-
 /// A validated filesystem observation supplied by the caller.
 ///
 /// Size and modification time are nonnegative safe integers on both targets. Optional hash and identity strings are nonempty when present; mode is stored as supplied. The caller chooses consistent modification-time units.
@@ -941,38 +847,15 @@ pub fn entry_file(
   content_hash content_hash: Option(String),
   file_id file_id: Option(String),
 ) -> Result(Entry, FilesystemError) {
-  case filesystem_entry_validate_size(size) {
-    Error(error) -> Error(error)
-    Ok(_) ->
-      case filesystem_entry_validate_mtime(mtime) {
-        Error(error) -> Error(error)
-        Ok(_) ->
-          case
-            filesystem_entry_validate_optional_string(
-              "content_hash",
-              content_hash,
-            )
-          {
-            Error(error) -> Error(error)
-            Ok(_) ->
-              case
-                filesystem_entry_validate_optional_string("file_id", file_id)
-              {
-                Error(error) -> Error(error)
-                Ok(_) ->
-                  Ok(Entry(
-                    path: path,
-                    kind: File,
-                    size: size,
-                    mtime: mtime,
-                    mode: mode,
-                    content_hash: content_hash,
-                    file_id: file_id,
-                  ))
-              }
-          }
-      }
-  }
+  filesystem_entry_validate(Entry(
+    path:,
+    kind: File,
+    size:,
+    mtime:,
+    mode:,
+    content_hash:,
+    file_id:,
+  ))
 }
 
 /// Validate a directory observation, storing size zero and no content hash.
@@ -984,7 +867,15 @@ pub fn entry_directory(
   mode mode: Int,
   file_id file_id: Option(String),
 ) -> Result(Entry, FilesystemError) {
-  filesystem_entry_build_non_file(path, Directory, mtime, mode, file_id)
+  filesystem_entry_validate(Entry(
+    path:,
+    kind: Directory,
+    size: 0,
+    mtime:,
+    mode:,
+    content_hash: None,
+    file_id:,
+  ))
 }
 
 /// Validate a symbolic-link observation, storing size zero and no content hash.
@@ -996,7 +887,15 @@ pub fn entry_symlink(
   mode mode: Int,
   file_id file_id: Option(String),
 ) -> Result(Entry, FilesystemError) {
-  filesystem_entry_build_non_file(path, Symlink, mtime, mode, file_id)
+  filesystem_entry_validate(Entry(
+    path:,
+    kind: Symlink,
+    size: 0,
+    mtime:,
+    mode:,
+    content_hash: None,
+    file_id:,
+  ))
 }
 
 /// Read the entry's normalized path.
@@ -1034,65 +933,34 @@ pub fn entry_file_id(entry entry: Entry) -> Option(String) {
   entry.file_id
 }
 
-fn filesystem_entry_entries_content_hash_equal(a a: Entry, b b: Entry) -> Bool {
-  case a.content_hash, b.content_hash {
-    Some(left), Some(right) -> left == right
-    _, _ -> False
-  }
-}
-
-fn filesystem_entry_entries_have_both_hashes(a a: Entry, b b: Entry) -> Bool {
-  case a.content_hash, b.content_hash {
-    Some(_), Some(_) -> True
-    _, _ -> False
-  }
-}
-
-fn filesystem_entry_build_non_file(
-  path: NormalizedPath,
-  kind: EntryKind,
-  mtime: Int,
-  mode: Int,
-  file_id: Option(String),
-) -> Result(Entry, FilesystemError) {
-  case filesystem_entry_validate_mtime(mtime) {
-    Error(error) -> Error(error)
-    Ok(_) ->
-      case filesystem_entry_validate_optional_string("file_id", file_id) {
-        Error(error) -> Error(error)
-        Ok(_) ->
-          Ok(Entry(
-            path: path,
-            kind: kind,
-            size: 0,
-            mtime: mtime,
-            mode: mode,
-            content_hash: None,
-            file_id: file_id,
-          ))
-      }
-  }
-}
-
-fn filesystem_entry_validate_size(size: Int) -> Result(Nil, FilesystemError) {
-  filesystem_entry_validate_non_negative_bounded("size", size)
-}
-
-fn filesystem_entry_validate_mtime(mtime: Int) -> Result(Nil, FilesystemError) {
-  filesystem_entry_validate_non_negative_bounded("mtime", mtime)
+fn filesystem_entry_validate(entry: Entry) -> Result(Entry, FilesystemError) {
+  use Nil <- result.try(filesystem_entry_validate_non_negative_bounded(
+    "size",
+    entry.size,
+  ))
+  use Nil <- result.try(filesystem_entry_validate_non_negative_bounded(
+    "mtime",
+    entry.mtime,
+  ))
+  use Nil <- result.try(filesystem_entry_validate_optional_string(
+    "content_hash",
+    entry.content_hash,
+  ))
+  use Nil <- result.map(filesystem_entry_validate_optional_string(
+    "file_id",
+    entry.file_id,
+  ))
+  entry
 }
 
 fn filesystem_entry_validate_non_negative_bounded(
   field: String,
   value: Int,
 ) -> Result(Nil, FilesystemError) {
-  case value < 0 {
-    True -> Error(NegativeEntryField(field: field, actual: value))
-    False ->
-      case value > fsevent_entry_max_safe_int {
-        True -> Error(EntryFieldOverflow(field: field, actual: value))
-        False -> Ok(Nil)
-      }
+  case value < 0, value > max_safe_integer {
+    True, _ -> Error(NegativeEntryField(field: field, actual: value))
+    False, True -> Error(EntryFieldOverflow(field: field, actual: value))
+    False, False -> Ok(Nil)
   }
 }
 
@@ -1391,10 +1259,7 @@ pub fn snapshot_get(
   snapshot snapshot: Snapshot,
   path path: NormalizedPath,
 ) -> Option(Entry) {
-  case dict.get(snapshot.by_path, path_to_string(path: path)) {
-    Ok(value) -> Some(value)
-    Error(Nil) -> None
-  }
+  filesystem_snapshot_lookup_by_key(snapshot, path.value)
 }
 
 /// Return the number of entries in the snapshot.
@@ -1420,10 +1285,7 @@ fn filesystem_snapshot_lookup_by_key(
   snapshot: Snapshot,
   key: String,
 ) -> Option(Entry) {
-  case dict.get(snapshot.by_path, key) {
-    Ok(value) -> Some(value)
-    Error(Nil) -> None
-  }
+  dict.get(snapshot.by_path, key) |> option.from_result
 }
 
 fn filesystem_snapshot_insert_all(
@@ -1590,35 +1452,30 @@ type CronPlan {
 }
 
 fn compile_cron(spec spec: Cron) -> CronPlan {
+  let day_of_week = case compile_cron_selector(spec.day_of_week, 0, 6) {
+    AnyCronValue(..) as any -> any
+    // Both 0 and 7 mean Sunday.
+    SelectedCronValues(values) ->
+      SelectedCronValues(sorted_unique(list.map(values, fn(day) { day % 7 })))
+  }
   CronPlan(
-    minute: cron_normalize_normalize_selector(spec.minute, 0, 59, False),
-    hour: cron_normalize_normalize_selector(spec.hour, 0, 23, False),
-    day_of_month: cron_normalize_normalize_selector(
-      spec.day_of_month,
-      1,
-      31,
-      False,
-    ),
-    month: cron_normalize_normalize_selector(spec.month, 1, 12, False),
-    day_of_week: cron_normalize_normalize_selector(spec.day_of_week, 0, 6, True),
+    minute: compile_cron_selector(spec.minute, 0, 59),
+    hour: compile_cron_selector(spec.hour, 0, 23),
+    day_of_month: compile_cron_selector(spec.day_of_month, 1, 31),
+    month: compile_cron_selector(spec.month, 1, 12),
+    day_of_week:,
   )
 }
 
-fn cron_normalize_normalize_selector(
+fn compile_cron_selector(
   selector: CronSelector,
   min: Int,
   max: Int,
-  normalize_day_of_week: Bool,
 ) -> CronSelection {
   case selector {
     CronAny -> AnyCronValue(min:, max:)
     CronValues(_) ->
-      SelectedCronValues(cron_validator_selector_values(
-        selector,
-        min,
-        max,
-        normalize_day_of_week: normalize_day_of_week,
-      ))
+      SelectedCronValues(cron_validator_selector_values(selector, min, max))
   }
 }
 
@@ -1672,208 +1529,137 @@ pub type CronValidationError {
 type CronAliases {
   NoCronAliases
   CronMonthAliases
-  CronValidatorDayAliases
+  CronDayAliases
 }
+
+type CronFieldRule {
+  CronFieldRule(field: CronField, min: Int, max: Int, aliases: CronAliases)
+}
+
+const cron_minute_rule = CronFieldRule(CronMinute, 0, 59, NoCronAliases)
+
+const cron_hour_rule = CronFieldRule(CronHour, 0, 23, NoCronAliases)
+
+const cron_day_of_month_rule =
+  CronFieldRule(CronDayOfMonth, 1, 31, NoCronAliases)
+
+const cron_month_rule = CronFieldRule(CronMonth, 1, 12, CronMonthAliases)
+
+const cron_day_of_week_rule = CronFieldRule(CronDayOfWeek, 0, 7, CronDayAliases)
 
 /// Validate raw cron fields and produce a reusable cron specification.
 ///
 /// Check minute, hour, day of month, month, and day of week in that order, then date constraints. Sunday accepts 0 or 7. Numbers are unsigned decimal digits. When both day fields are restricted, a match in either field is sufficient. Only a plain `*` is a wildcard for this rule, as in croniter: `*/2` restricts its field, while Vixie cron treats a field beginning with `*` as a wildcard. Preserve the distinction between a wildcard and an explicitly listed full range.
 pub fn cron_validate(raw raw: RawCron) -> Result(Cron, CronValidationError) {
-  {
-    use minute <- result.try(cron_validator_parse_selector(
-      CronMinute,
-      raw.minute,
-      0,
-      59,
-      NoCronAliases,
-    ))
-    use hour <- result.try(cron_validator_parse_selector(
-      CronHour,
-      raw.hour,
-      0,
-      23,
-      NoCronAliases,
-    ))
-    use day_of_month <- result.try(cron_validator_parse_selector(
-      CronDayOfMonth,
-      raw.day_of_month,
-      1,
-      31,
-      NoCronAliases,
-    ))
-    use month <- result.try(cron_validator_parse_selector(
-      CronMonth,
-      raw.month,
-      1,
-      12,
-      CronMonthAliases,
-    ))
-    use day_of_week <- result.try(cron_validator_parse_selector(
-      CronDayOfWeek,
-      raw.day_of_week,
-      0,
-      7,
-      CronValidatorDayAliases,
-    ))
-
-    let spec = Cron(minute:, hour:, day_of_month:, month:, day_of_week:)
-
-    case cron_validator_validate_semantics(spec) {
-      Ok(_) -> Ok(spec)
-      Error(error) -> Error(error)
-    }
-  }
-}
-
-fn cron_validator_from_selectors(
-  minute minute: CronSelector,
-  hour hour: CronSelector,
-  day_of_month day_of_month: CronSelector,
-  month month: CronSelector,
-  day_of_week day_of_week: CronSelector,
-) -> Result(Cron, CronValidationError) {
-  use minute <- result.try(cron_validator_check_selector(
-    CronMinute,
-    minute,
-    0,
-    59,
+  let parse = cron_validator_parse_selector
+  use minute <- result.try(parse(cron_minute_rule, raw.minute))
+  use hour <- result.try(parse(cron_hour_rule, raw.hour))
+  use day_of_month <- result.try(parse(cron_day_of_month_rule, raw.day_of_month))
+  use month <- result.try(parse(cron_month_rule, raw.month))
+  use day_of_week <- result.try(parse(cron_day_of_week_rule, raw.day_of_week))
+  cron_validator_validate_semantics(Cron(
+    minute:,
+    hour:,
+    day_of_month:,
+    month:,
+    day_of_week:,
   ))
-  use hour <- result.try(cron_validator_check_selector(CronHour, hour, 0, 23))
-  use day_of_month <- result.try(cron_validator_check_selector(
-    CronDayOfMonth,
-    day_of_month,
-    1,
-    31,
-  ))
-  use month <- result.try(cron_validator_check_selector(CronMonth, month, 1, 12))
-  use day_of_week <- result.try(cron_validator_check_selector(
-    CronDayOfWeek,
-    day_of_week,
-    0,
-    7,
-  ))
-  let spec = Cron(minute:, hour:, day_of_month:, month:, day_of_week:)
-  case cron_validator_validate_semantics(spec) {
-    Ok(_) -> Ok(spec)
-    Error(error) -> Error(error)
-  }
 }
 
 fn cron_validator_check_selector(
-  field: CronField,
+  rule: CronFieldRule,
   selector: CronSelector,
-  min: Int,
-  max: Int,
 ) -> Result(CronSelector, CronValidationError) {
   case selector {
     CronAny -> Ok(CronAny)
-    CronValues([]) -> Error(CronInvalidList(field: field, value: ""))
+    CronValues([]) -> Error(CronInvalidList(field: rule.field, value: ""))
     CronValues(items) ->
-      list.try_each(items, cron_validator_check_item(field, _, min, max))
+      list.try_each(items, cron_validator_check_item(rule, _))
       |> result.replace(selector)
   }
 }
 
 fn cron_validator_check_item(
-  field: CronField,
+  rule: CronFieldRule,
   item: CronItem,
-  min: Int,
-  max: Int,
 ) -> Result(Nil, CronValidationError) {
   case item {
     CronExact(value) ->
-      cron_validator_ensure_range(field, value, min, max) |> result.replace(Nil)
+      cron_validator_ensure_range(rule, value) |> result.replace(Nil)
     CronRange(start, end) ->
       cron_validator_check_bounds(
-        field,
+        rule,
         start,
         end,
-        min,
-        max,
         cron_validator_item_to_string(item),
       )
-    CronStep(base, step) ->
-      case cron_validator_step_in_bounds(step, min, max) {
-        False ->
-          Error(CronInvalidStep(
-            field: field,
-            value: cron_validator_item_to_string(item),
-          ))
-        True ->
-          case base {
-            CronStepAny -> Ok(Nil)
-            CronStepExact(value) ->
-              cron_validator_ensure_range(field, value, min, max)
-              |> result.replace(Nil)
-            CronStepRange(start, end) ->
-              cron_validator_check_bounds(
-                field,
-                start,
-                end,
-                min,
-                max,
-                cron_validator_step_base_to_string(base),
-              )
-          }
+    CronStep(base, step) -> {
+      use Nil <- result.try(cron_validator_check_step(
+        rule,
+        step,
+        cron_validator_item_to_string(item),
+      ))
+      case base {
+        CronStepAny -> Ok(Nil)
+        CronStepExact(value) ->
+          cron_validator_ensure_range(rule, value) |> result.replace(Nil)
+        CronStepRange(start, end) ->
+          cron_validator_check_bounds(
+            rule,
+            start,
+            end,
+            cron_validator_step_base_to_string(base),
+          )
       }
+    }
   }
 }
 
 fn cron_validator_check_bounds(
-  field: CronField,
+  rule: CronFieldRule,
   start: Int,
   end: Int,
-  min: Int,
-  max: Int,
   text: String,
 ) -> Result(Nil, CronValidationError) {
-  use _ <- result.try(cron_validator_ensure_range(field, start, min, max))
-  use _ <- result.try(cron_validator_ensure_range(field, end, min, max))
+  use _ <- result.try(cron_validator_ensure_range(rule, start))
+  use _ <- result.try(cron_validator_ensure_range(rule, end))
   case start <= end {
     True -> Ok(Nil)
-    False -> Error(CronInvalidRange(field: field, value: text))
+    False -> Error(CronInvalidRange(field: rule.field, value: text))
   }
 }
 
-fn cron_validator_step_in_bounds(step: Int, min: Int, max: Int) -> Bool {
-  step > 0 && step <= max - min + 1
+fn cron_validator_check_step(
+  rule: CronFieldRule,
+  step: Int,
+  text: String,
+) -> Result(Nil, CronValidationError) {
+  case step > 0 && step <= rule.max - rule.min + 1 {
+    True -> Ok(Nil)
+    False -> Error(CronInvalidStep(field: rule.field, value: text))
+  }
 }
 
 /// Render the specification as a canonical five-field cron expression.
 pub fn cron_to_string(spec spec: Cron) -> String {
-  string.join(
-    [
-      cron_validator_selector_to_string(spec.minute),
-      cron_validator_selector_to_string(spec.hour),
-      cron_validator_selector_to_string(spec.day_of_month),
-      cron_validator_selector_to_string(spec.month),
-      cron_validator_selector_to_string(spec.day_of_week),
-    ],
-    with: " ",
-  )
+  [spec.minute, spec.hour, spec.day_of_month, spec.month, spec.day_of_week]
+  |> list.map(cron_validator_selector_to_string)
+  |> string.join(with: " ")
 }
 
 fn cron_validator_validate_semantics(
   spec: Cron,
-) -> Result(Nil, CronValidationError) {
-  case cron_validator_day_of_week_is_any(spec.day_of_week) {
-    False -> Ok(Nil)
-    True ->
-      case cron_validator_schedule_possible(spec.day_of_month, spec.month) {
-        True -> Ok(Nil)
-        False ->
-          Error(CronImpossibleDate(
-            day_of_month: cron_validator_selector_to_string(spec.day_of_month),
-            month: cron_validator_selector_to_string(spec.month),
-          ))
-      }
-  }
-}
-
-fn cron_validator_day_of_week_is_any(selector: CronSelector) -> Bool {
-  case selector {
-    CronAny -> True
-    CronValues(_) -> False
+) -> Result(Cron, CronValidationError) {
+  case
+    spec.day_of_week != CronAny
+    || cron_validator_schedule_possible(spec.day_of_month, spec.month)
+  {
+    True -> Ok(spec)
+    False ->
+      Error(CronImpossibleDate(
+        day_of_month: cron_validator_selector_to_string(spec.day_of_month),
+        month: cron_validator_selector_to_string(spec.month),
+      ))
   }
 }
 
@@ -1881,192 +1667,122 @@ fn cron_validator_schedule_possible(
   day_of_month: CronSelector,
   month: CronSelector,
 ) -> Bool {
-  let months =
-    cron_validator_selector_values(month, 1, 12, normalize_day_of_week: False)
-  let days =
-    cron_validator_selector_values(
-      day_of_month,
-      1,
-      31,
-      normalize_day_of_week: False,
-    )
-
-  list.any(months, fn(month) {
+  let days = cron_validator_selector_values(day_of_month, 1, 31)
+  cron_validator_selector_values(month, 1, 12)
+  |> list.any(fn(month) {
     let maximum = internal_gregorian_longest_month(month)
     list.any(days, fn(day) { day <= maximum })
   })
 }
 
 fn cron_validator_parse_selector(
-  field: CronField,
+  rule: CronFieldRule,
   value: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
 ) -> Result(CronSelector, CronValidationError) {
   case value {
     "*" -> Ok(CronAny)
-    _ ->
-      case list.any(string.split(value, on: ","), string.is_empty) {
-        True -> Error(CronInvalidList(field: field, value: value))
-        False ->
-          cron_validator_parse_items(
-            string.split(value, on: ","),
-            field,
-            min,
-            max,
-            aliases,
-            [],
-          )
-      }
+    _ -> {
+      use parts <- result.try(
+        split_nonempty(value, on: ",")
+        |> result.replace_error(CronInvalidList(field: rule.field, value: value)),
+      )
+      list.try_map(parts, cron_validator_parse_item(rule, _))
+      |> result.map(CronValues)
+    }
   }
 }
 
-fn cron_validator_parse_items(
-  parts: List(String),
-  field: CronField,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
-  acc: List(CronItem),
-) -> Result(CronSelector, CronValidationError) {
-  case parts {
-    [] -> Ok(CronValues(list.reverse(acc)))
-    [part, ..rest] ->
-      case cron_validator_parse_item(field, part, min, max, aliases) {
-        Ok(item) ->
-          cron_validator_parse_items(rest, field, min, max, aliases, [
-            item,
-            ..acc
-          ])
-        Error(error) -> Error(error)
-      }
+// Split the text, rejecting empty parts.
+fn split_nonempty(
+  text: String,
+  on separator: String,
+) -> Result(List(String), Nil) {
+  let parts = string.split(text, on: separator)
+  case list.contains(parts, "") {
+    True -> Error(Nil)
+    False -> Ok(parts)
   }
 }
 
 fn cron_validator_parse_item(
-  field: CronField,
+  rule: CronFieldRule,
   part: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
-) -> Result(CronItem, CronValidationError) {
-  case string.contains(part, contain: "/") {
-    True -> cron_validator_parse_step(field, part, min, max, aliases)
-    False ->
-      case string.contains(part, contain: "-") {
-        True -> cron_validator_parse_range(field, part, min, max, aliases)
-        False ->
-          case cron_validator_parse_value(field, part, min, max, aliases) {
-            Ok(value) -> Ok(CronExact(value))
-            Error(error) -> Error(error)
-          }
-      }
-  }
-}
-
-fn cron_validator_parse_step(
-  field: CronField,
-  part: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
 ) -> Result(CronItem, CronValidationError) {
   case string.split(part, on: "/") {
+    [_] -> {
+      use base <- result.map(cron_validator_parse_base(rule, part))
+      case base {
+        #(start, Some(end)) -> CronRange(start, end)
+        #(value, None) -> CronExact(value)
+      }
+    }
     [base, step_text] if base != "" && step_text != "" -> {
       use step <- result.try(
         parse_digits(step_text)
-        |> result.replace_error(CronInvalidStep(field, part)),
+        |> result.replace_error(CronInvalidStep(rule.field, part)),
       )
-      case cron_validator_step_in_bounds(step, min, max) {
-        False -> Error(CronInvalidStep(field, part))
-        True ->
-          cron_validator_parse_step_base(field, base, min, max, aliases)
-          |> result.map(CronStep(_, step))
-      }
+      use Nil <- result.try(cron_validator_check_step(rule, step, part))
+      cron_validator_parse_step_base(rule, base)
+      |> result.map(CronStep(_, step))
     }
-    _ -> Error(CronInvalidStep(field, part))
+    _ -> Error(CronInvalidStep(rule.field, part))
   }
 }
 
 fn cron_validator_parse_step_base(
-  field: CronField,
-  base: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
+  rule: CronFieldRule,
+  text: String,
 ) -> Result(CronStepBase, CronValidationError) {
-  case base {
+  case text {
     "*" -> Ok(CronStepAny)
-    _ ->
-      case string.contains(base, "-") {
-        True -> cron_parse_step_range(field, base, min, max, aliases)
-        False ->
-          cron_validator_parse_value(field, base, min, max, aliases)
-          |> result.map(CronStepExact)
+    _ -> {
+      use base <- result.map(cron_validator_parse_base(rule, text))
+      case base {
+        #(start, Some(end)) -> CronStepRange(start, end)
+        #(value, None) -> CronStepExact(value)
       }
+    }
   }
 }
 
-fn cron_validator_parse_range(
-  field: CronField,
-  part: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
-) -> Result(CronItem, CronValidationError) {
-  case string.split(part, on: "-") {
-    [start_text, end_text] ->
-      case start_text == "" || end_text == "" {
-        True -> Error(CronInvalidRange(field: field, value: part))
-        False -> {
-          use start <- result.try(cron_validator_parse_value(
-            field,
-            start_text,
-            min,
-            max,
-            aliases,
-          ))
-          use end <- result.try(cron_validator_parse_value(
-            field,
-            end_text,
-            min,
-            max,
-            aliases,
-          ))
-          case start <= end {
-            True -> Ok(CronRange(start, end))
-            False -> Error(CronInvalidRange(field: field, value: part))
-          }
-        }
+// Parse a single value, or the start and end of an inclusive range.
+fn cron_validator_parse_base(
+  rule: CronFieldRule,
+  text: String,
+) -> Result(#(Int, Option(Int)), CronValidationError) {
+  case string.split(text, on: "-") {
+    [_] -> {
+      use value <- result.map(cron_validator_parse_value(rule, text))
+      #(value, None)
+    }
+    [start_text, end_text] if start_text != "" && end_text != "" -> {
+      use start <- result.try(cron_validator_parse_value(rule, start_text))
+      use end <- result.try(cron_validator_parse_value(rule, end_text))
+      case start <= end {
+        True -> Ok(#(start, Some(end)))
+        False -> Error(CronInvalidRange(field: rule.field, value: text))
       }
-    _ -> Error(CronInvalidRange(field: field, value: part))
+    }
+    _ -> Error(CronInvalidRange(field: rule.field, value: text))
   }
 }
 
 fn cron_validator_parse_value(
-  field: CronField,
+  rule: CronFieldRule,
   value: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
 ) -> Result(Int, CronValidationError) {
-  case parse_digits(value) {
-    Ok(number) -> cron_validator_ensure_range(field, number, min, max)
+  let parsed =
+    parse_digits(value)
+    |> result.lazy_or(fn() { cron_validator_parse_alias(value, rule.aliases) })
+  case parsed {
+    Ok(number) -> cron_validator_ensure_range(rule, number)
     Error(Nil) ->
-      case cron_validator_parse_alias(value, aliases) {
-        Ok(number) -> cron_validator_ensure_range(field, number, min, max)
-        Error(Nil) ->
-          case cron_validator_has_reserved_quartz_syntax(value) {
-            True -> Error(CronUnsupportedSyntax(field: field, value: value))
-            False ->
-              case aliases {
-                NoCronAliases ->
-                  Error(CronInvalidNumber(field: field, value: value))
-                CronMonthAliases | CronValidatorDayAliases ->
-                  Error(CronInvalidAlias(field: field, value: value))
-              }
-          }
+      case cron_validator_has_reserved_quartz_syntax(value), rule.aliases {
+        True, _ -> Error(CronUnsupportedSyntax(field: rule.field, value: value))
+        False, NoCronAliases ->
+          Error(CronInvalidNumber(field: rule.field, value: value))
+        False, CronMonthAliases | False, CronDayAliases ->
+          Error(CronInvalidAlias(field: rule.field, value: value))
       }
   }
 }
@@ -2080,14 +1796,11 @@ fn cron_validator_has_reserved_quartz_syntax(value: String) -> Bool {
 }
 
 fn cron_validator_ensure_range(
-  field: CronField,
+  rule: CronFieldRule,
   number: Int,
-  min: Int,
-  max: Int,
 ) -> Result(Int, CronValidationError) {
-  case number < min || number > max {
-    True ->
-      Error(CronOutOfRange(field: field, min: min, max: max, actual: number))
+  case number < rule.min || number > rule.max {
+    True -> Error(CronOutOfRange(rule.field, rule.min, rule.max, number))
     False -> Ok(number)
   }
 }
@@ -2116,7 +1829,7 @@ fn cron_validator_parse_alias(
         "DEC" -> Ok(12)
         _ -> Error(Nil)
       }
-    CronValidatorDayAliases ->
+    CronDayAliases ->
       case upper {
         "SUN" -> Ok(0)
         "MON" -> Ok(1)
@@ -2134,34 +1847,24 @@ fn cron_validator_selector_values(
   selector: CronSelector,
   min: Int,
   max: Int,
-  normalize_day_of_week normalize_day_of_week: Bool,
 ) -> List(Int) {
-  let values = case selector {
-    CronAny -> cron_validator_inclusive_range(min, max)
+  case selector {
+    CronAny -> int_range(min, max)
     CronValues(items) ->
       items
-      |> list.flat_map(fn(item) { cron_validator_item_values(item, min, max) })
+      |> list.flat_map(cron_validator_item_values(_, min, max))
+      |> sorted_unique
   }
+}
 
-  case normalize_day_of_week {
-    True ->
-      values
-      |> list.map(fn(value) {
-        case value == 7 {
-          True -> 0
-          False -> value
-        }
-      })
-      |> list.sort(by: int.compare)
-      |> list.unique
-    False -> list.unique(list.sort(values, by: int.compare))
-  }
+fn sorted_unique(values: List(Int)) -> List(Int) {
+  values |> list.sort(by: int.compare) |> list.unique
 }
 
 fn cron_validator_item_values(item: CronItem, min: Int, max: Int) -> List(Int) {
   case item {
     CronExact(value) -> [value]
-    CronRange(start, end) -> cron_validator_inclusive_range(start, end)
+    CronRange(start, end) -> int_range(start, end)
     CronStep(base, step) ->
       case base {
         CronStepAny -> cron_validator_stepped_values(min, max, step)
@@ -2183,11 +1886,8 @@ fn cron_validator_stepped_values(
   }
 }
 
-fn cron_validator_inclusive_range(start: Int, stop: Int) -> List(Int) {
-  case start > stop {
-    True -> []
-    False -> [start, ..cron_validator_inclusive_range(start + 1, stop)]
-  }
+fn int_range(start: Int, stop: Int) -> List(Int) {
+  cron_validator_stepped_values(start, stop, 1)
 }
 
 fn cron_validator_selector_to_string(selector: CronSelector) -> String {
@@ -2339,58 +2039,19 @@ fn cron_parser_is_whitespace(grapheme: String) -> Bool {
 }
 
 fn cron_evaluator_matches(plan plan: CronPlan, at at: DateTime) -> Bool {
-  let minute_match =
-    cron_evaluator_int_set_contains(plan.minute, at.time.minutes)
-  let hour_match = cron_evaluator_int_set_contains(plan.hour, at.time.hours)
-  let month_match =
-    cron_evaluator_int_set_contains(
-      plan.month,
-      calendar.month_to_int(at.date.month),
-    )
-  let day_of_month_match =
-    cron_evaluator_int_set_contains(plan.day_of_month, at.date.day)
-  let day_of_week_match =
-    cron_evaluator_int_set_contains(
-      plan.day_of_week,
-      internal_calendar_day_of_week_number(at.date),
-    )
-
   // UNIX cron is minute-granular per POSIX — the five fields are minute /
   // hour / day-of-month / month / day-of-week with no second field. Any
   // instant within a matching minute is a firing, regardless of seconds.
-  minute_match
-  && hour_match
-  && month_match
-  && cron_evaluator_matches_day(plan, day_of_month_match, day_of_week_match)
+  cron_evaluator_int_set_contains(plan.minute, at.time.minutes)
+  && cron_evaluator_int_set_contains(plan.hour, at.time.hours)
+  && cron_month_matches(plan, at.date)
+  && cron_day_matches(plan, at.date)
 }
 
 fn cron_evaluator_int_set_contains(int_set: CronSelection, value: Int) -> Bool {
   case int_set {
     AnyCronValue(min:, max:) -> value >= min && value <= max
-    SelectedCronValues(values) -> list.any(values, fn(item) { item == value })
-  }
-}
-
-fn cron_evaluator_matches_day(
-  plan: CronPlan,
-  day_of_month_match: Bool,
-  day_of_week_match: Bool,
-) -> Bool {
-  let dom_any = cron_evaluator_is_any(plan.day_of_month)
-  let dow_any = cron_evaluator_is_any(plan.day_of_week)
-
-  case dom_any, dow_any {
-    True, True -> True
-    True, False -> day_of_week_match
-    False, True -> day_of_month_match
-    False, False -> day_of_month_match || day_of_week_match
-  }
-}
-
-fn cron_evaluator_is_any(int_set: CronSelection) -> Bool {
-  case int_set {
-    AnyCronValue(_, _) -> True
-    SelectedCronValues(_) -> False
+    SelectedCronValues(values) -> list.contains(values, value)
   }
 }
 
@@ -2425,15 +2086,6 @@ pub type Metadata {
   )
 }
 
-fn event_metadata_empty() -> Metadata {
-  Metadata(
-    correlation_id: None,
-    causation_id: None,
-    trace_id: None,
-    attributes: dict.new(),
-  )
-}
-
 /// An event producer classification, including a caller-named custom source.
 pub type SourceKind {
   ScheduleSource
@@ -2450,10 +2102,6 @@ pub type SourceKind {
 /// An event producer's kind, identifier, and optional display name.
 pub type Source {
   Source(kind: SourceKind, id: String, name: Option(String))
-}
-
-fn event_source_new(kind kind: SourceKind, id id: String) -> Source {
-  Source(kind: kind, id: id, name: None)
 }
 
 /// Return the stable source label.
@@ -2501,6 +2149,12 @@ fn internal_digits_pad4(value: Int) -> String {
   }
 }
 
+fn internal_digits_time(time: calendar.TimeOfDay) -> String {
+  internal_digits_pad2(time.hours)
+  <> internal_digits_pad2(time.minutes)
+  <> internal_digits_pad2(time.seconds)
+}
+
 fn internal_calendar_compare(left: DateTime, right: DateTime) -> Order {
   int.compare(left.date.year, right.date.year)
   |> order.break_tie(with: int.compare(
@@ -2518,23 +2172,7 @@ fn internal_calendar_less_than(left: DateTime, right: DateTime) -> Bool {
 }
 
 fn internal_calendar_less_or_equal(left: DateTime, right: DateTime) -> Bool {
-  case internal_calendar_compare(left, right) {
-    Lt -> True
-    Eq -> True
-    Gt -> False
-  }
-}
-
-fn internal_calendar_greater_than(left: DateTime, right: DateTime) -> Bool {
-  internal_calendar_compare(left, right) == Gt
-}
-
-fn internal_calendar_greater_or_equal(left: DateTime, right: DateTime) -> Bool {
-  case internal_calendar_compare(left, right) {
-    Gt -> True
-    Eq -> True
-    Lt -> False
-  }
+  internal_calendar_compare(left, right) != Gt
 }
 
 fn internal_calendar_equals(left: DateTime, right: DateTime) -> Bool {
@@ -2685,13 +2323,7 @@ fn recurrence_count_from_anchor(
   let eras = target.era - anchor.era
   case plan.fixed_step {
     Some(step) if eras < 700_000 && eras > -700_000 -> {
-      let distance =
-        eras
-        * 12_622_780_800
-        + { target.day - anchor.day }
-        * 86_400
-        + target.second
-        - anchor.second
+      let distance = civil_seconds_between(anchor, target)
       let count = case distance < 0, exclusive {
         True, _ -> 0
         False, False -> { distance + step - 1 } / step
@@ -2716,7 +2348,7 @@ fn rrule_normalize_default_by_hour(
   anchor: DateTime,
 ) -> List(Int) {
   case frequency {
-    Secondly | Minutely | Hourly -> rrule_normalize_range_inclusive(0, 23)
+    Secondly | Minutely | Hourly -> int_range(0, 23)
     Daily | Weekly | Monthly | Yearly -> [
       anchor.time.hours,
     ]
@@ -2728,7 +2360,7 @@ fn rrule_normalize_default_by_minute(
   anchor: DateTime,
 ) -> List(Int) {
   case frequency {
-    Secondly | Minutely -> rrule_normalize_range_inclusive(0, 59)
+    Secondly | Minutely -> int_range(0, 59)
     Hourly | Daily | Weekly | Monthly | Yearly -> [anchor.time.minutes]
   }
 }
@@ -2738,25 +2370,10 @@ fn rrule_normalize_default_seconds(
   anchor: DateTime,
 ) -> List(Int) {
   case frequency {
-    Secondly -> rrule_normalize_range_inclusive(0, 59)
+    Secondly -> int_range(0, 59)
     Minutely | Hourly | Daily | Weekly | Monthly | Yearly -> [
       anchor.time.seconds,
     ]
-  }
-}
-
-fn rrule_normalize_range_inclusive(from: Int, to: Int) -> List(Int) {
-  rrule_normalize_range_loop(to, from, [])
-}
-
-fn rrule_normalize_range_loop(
-  current: Int,
-  from: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case current < from {
-    True -> acc
-    False -> rrule_normalize_range_loop(current - 1, from, [current, ..acc])
   }
 }
 
@@ -3052,7 +2669,7 @@ fn rrule_validator_check_int_list(
           reject_zero,
         )
       })
-      |> result.replace(Some(list.unique(list.sort(items, by: int.compare))))
+      |> result.replace(Some(sorted_unique(items)))
   }
 }
 
@@ -3149,36 +2766,17 @@ fn rrule_validator_apply_part(
         IntervalPart,
         fn(updated) { PartialRecurrenceRule(..partial, interval: updated) },
       )
-    "COUNT" ->
-      case rrule_validator_parse_positive_int(CountPart, value) {
-        Error(error) -> Error(error)
-        Ok(count) ->
-          case partial.end_condition {
-            Forever ->
-              Ok(PartialRecurrenceRule(..partial, end_condition: Count(count)))
-            Count(_) -> Error(RruleDuplicatePart(part: CountPart))
-            Until(_) ->
-              Error(RruleMutuallyExclusiveParts(
-                left: CountPart,
-                right: UntilPart,
-              ))
-          }
-      }
-    "UNTIL" ->
-      case rrule_validator_parse_until(value) {
-        Error(error) -> Error(error)
-        Ok(until) ->
-          case partial.end_condition {
-            Forever ->
-              Ok(PartialRecurrenceRule(..partial, end_condition: Until(until)))
-            Count(_) ->
-              Error(RruleMutuallyExclusiveParts(
-                left: CountPart,
-                right: UntilPart,
-              ))
-            Until(_) -> Error(RruleDuplicatePart(part: UntilPart))
-          }
-      }
+    "COUNT" -> {
+      use count <- result.try(rrule_validator_parse_positive_int(
+        CountPart,
+        value,
+      ))
+      rrule_validator_set_end_condition(partial, Count(count))
+    }
+    "UNTIL" -> {
+      use until <- result.try(rrule_validator_parse_until(value))
+      rrule_validator_set_end_condition(partial, Until(until))
+    }
     "BYDAY" ->
       rrule_validator_set_optional(
         partial.by_day,
@@ -3214,10 +2812,6 @@ fn rrule_validator_apply_part(
         ByMinutePart,
         fn(updated) { PartialRecurrenceRule(..partial, by_minute: updated) },
       )
-    "BYSECOND" -> Error(RruleUnsupportedPart(name: "BYSECOND"))
-    "BYYEARDAY" -> Error(RruleUnsupportedPart(name: "BYYEARDAY"))
-    "BYWEEKNO" -> Error(RruleUnsupportedPart(name: "BYWEEKNO"))
-    "BYSETPOS" -> Error(RruleUnsupportedPart(name: "BYSETPOS"))
     // Weeks always start on Monday here, which is the RFC 5545 default,
     // so WKST=MO changes nothing and is accepted. Other week starts are
     // not implemented.
@@ -3227,10 +2821,24 @@ fn rrule_validator_apply_part(
       case partial.week_start_seen, string.uppercase(value) {
         False, "MO" ->
           Ok(PartialRecurrenceRule(..partial, week_start_seen: True))
-        _, _ -> Error(RruleUnsupportedPart(name: "WKST"))
+        _, _ -> Error(RruleUnsupportedPart(name: name))
       }
-    "BYEASTER" -> Error(RruleUnsupportedPart(name: "BYEASTER"))
+    "BYSECOND" | "BYYEARDAY" | "BYWEEKNO" | "BYSETPOS" | "BYEASTER" ->
+      Error(RruleUnsupportedPart(name: name))
     _ -> Error(RruleUnknownPart(name: name))
+  }
+}
+
+fn rrule_validator_set_end_condition(
+  partial: PartialRecurrenceRule,
+  end_condition: EndCondition,
+) -> Result(PartialRecurrenceRule, RruleValidationError) {
+  case partial.end_condition, end_condition {
+    Forever, _ -> Ok(PartialRecurrenceRule(..partial, end_condition:))
+    Count(_), Count(_) -> Error(RruleDuplicatePart(part: CountPart))
+    Until(_), Until(_) -> Error(RruleDuplicatePart(part: UntilPart))
+    Count(_), _ | Until(_), _ ->
+      Error(RruleMutuallyExclusiveParts(left: CountPart, right: UntilPart))
   }
 }
 
@@ -3416,90 +3024,36 @@ fn rrule_validator_parse_int_list(
   max: Int,
   reject_zero: Bool,
 ) -> Result(List(Int), RruleValidationError) {
-  case list.any(string.split(value, on: ","), string.is_empty) {
-    True -> Error(RruleInvalidList(part: part, value: value))
-    False ->
-      rrule_validator_parse_int_items(
-        string.split(value, on: ","),
-        part,
-        min,
-        max,
-        reject_zero,
-        [],
-      )
-  }
-}
-
-fn rrule_validator_parse_int_items(
-  values: List(String),
-  part: RulePart,
-  min: Int,
-  max: Int,
-  reject_zero: Bool,
-  acc: List(Int),
-) -> Result(List(Int), RruleValidationError) {
-  case values {
-    [] -> Ok(list.unique(list.sort(acc, by: int.compare)))
-    [value, ..rest] ->
-      // Only BYMONTHDAY, the list that rejects zero, has signed values.
-      case
-        case reject_zero {
-          True -> int.parse(value)
-          False -> parse_digits(value)
-        }
-      {
-        Error(_) -> Error(RruleInvalidNumber(part: part, value: value))
-        Ok(number) ->
-          case
-            rrule_validator_check_int(
-              part,
-              number,
-              value,
-              min,
-              max,
-              reject_zero,
-            )
-          {
-            Error(error) -> Error(error)
-            Ok(_) ->
-              rrule_validator_parse_int_items(
-                rest,
-                part,
-                min,
-                max,
-                reject_zero,
-                [number, ..acc],
-              )
-          }
-      }
-  }
+  use items <- result.try(
+    split_nonempty(value, on: ",")
+    |> result.replace_error(RruleInvalidList(part: part, value: value)),
+  )
+  list.try_map(items, fn(item) {
+    // Only BYMONTHDAY, the list that rejects zero, has signed values.
+    let parsed = case reject_zero {
+      True -> int.parse(item)
+      False -> parse_digits(item)
+    }
+    use number <- result.try(result.replace_error(
+      parsed,
+      RruleInvalidNumber(part: part, value: item),
+    ))
+    rrule_validator_check_int(part, number, item, min, max, reject_zero)
+    |> result.replace(number)
+  })
+  |> result.map(sorted_unique)
 }
 
 fn rrule_validator_parse_weekday_specifiers(
   value: String,
 ) -> Result(List(WeekdaySpecifier), RruleValidationError) {
-  case list.any(string.split(value, on: ","), string.is_empty) {
-    True -> Error(RruleInvalidList(part: ByDayPart, value: value))
-    False ->
-      rrule_validator_collect_weekdays(string.split(value, on: ","), [], value)
-  }
-}
-
-fn rrule_validator_collect_weekdays(
-  values: List(String),
-  acc: List(WeekdaySpecifier),
-  original: String,
-) -> Result(List(WeekdaySpecifier), RruleValidationError) {
-  case values {
-    [] -> Ok(list.unique(list.reverse(acc)))
-    [value, ..rest] ->
-      case rrule_validator_parse_weekday_specifier(value) {
-        Ok(item) ->
-          rrule_validator_collect_weekdays(rest, [item, ..acc], original)
-        Error(Nil) ->
-          Error(RruleInvalidPartValue(part: ByDayPart, value: original))
-      }
-  }
+  use items <- result.try(
+    split_nonempty(value, on: ",")
+    |> result.replace_error(RruleInvalidList(part: ByDayPart, value: value)),
+  )
+  list.try_map(items, rrule_validator_parse_weekday_specifier)
+  |> result.map(list.unique)
+  |> result.replace_error(RruleInvalidPartValue(part: ByDayPart, value: value))
 }
 
 fn rrule_validator_parse_weekday_specifier(
@@ -3682,13 +3236,11 @@ fn rrule_validator_date_to_string(date: calendar.Date) -> String {
 fn rrule_validator_datetime_to_string(datetime: DateTime) -> String {
   let fraction = case datetime.time.nanoseconds {
     0 -> ""
-    nanos -> "." <> string.pad_start(int.to_string(nanos), 9, "0")
+    nanoseconds -> "." <> string.pad_start(int.to_string(nanoseconds), 9, "0")
   }
   rrule_validator_date_to_string(datetime.date)
   <> "T"
-  <> internal_digits_pad2(datetime.time.hours)
-  <> internal_digits_pad2(datetime.time.minutes)
-  <> internal_digits_pad2(datetime.time.seconds)
+  <> internal_digits_time(datetime.time)
   <> fraction
   <> "Z"
 }
@@ -3726,14 +3278,11 @@ fn rrule_parser_strip_prefix(input: String) -> String {
 }
 
 fn rrule_parser_parse_parts(body: String) -> Result(RawRRule, RruleParseError) {
-  case body {
-    "" -> Error(RruleParseInvalidRule(value: body))
-    _ ->
-      case list.any(string.split(body, on: ";"), string.is_empty) {
-        True -> Error(RruleParseInvalidRule(value: body))
-        False -> rrule_parser_collect_parts(string.split(body, on: ";"), [])
-      }
-  }
+  use parts <- result.try(
+    split_nonempty(body, on: ";")
+    |> result.replace_error(RruleParseInvalidRule(value: body)),
+  )
+  rrule_parser_collect_parts(parts, [])
 }
 
 fn rrule_parser_collect_parts(
@@ -3784,25 +3333,6 @@ fn rrule_evaluator_base_match(plan: RecurrencePlan, at: DateTime) -> Bool {
 
 fn rrule_evaluator_aligned(plan: RecurrencePlan, at: DateTime) -> Bool {
   recurrence_period_remainder(plan, at) == 0
-}
-
-fn rrule_evaluator_within_until(
-  end_condition: EndCondition,
-  at: DateTime,
-) -> Bool {
-  case end_condition {
-    Until(UntilDate(date)) ->
-      internal_calendar_less_or_equal(
-        at,
-        rrule_evaluator_date_to_datetime(date),
-      )
-    Until(UntilDateTime(limit)) -> internal_calendar_less_or_equal(at, limit)
-    Forever | Count(_) -> True
-  }
-}
-
-fn rrule_evaluator_date_to_datetime(date: calendar.Date) -> DateTime {
-  DateTime(date:, time: civil_time(hour: 23, minute: 59, second: 59))
 }
 
 fn rrule_evaluator_month_day_matches(
@@ -3881,18 +3411,6 @@ fn rrule_evaluator_nth_weekday_matches(
   case ordinal > 0 {
     True -> days_before / 7 + 1 == ordinal
     False -> { days_in_scope - 1 - days_before } / 7 + 1 == 0 - ordinal
-  }
-}
-
-fn rrule_evaluator_weekday_offset(day: calendar.DayOfWeek) -> Int {
-  case day {
-    calendar.Monday -> 0
-    calendar.Tuesday -> 1
-    calendar.Wednesday -> 2
-    calendar.Thursday -> 3
-    calendar.Friday -> 4
-    calendar.Saturday -> 5
-    calendar.Sunday -> 6
   }
 }
 
@@ -4455,12 +3973,12 @@ fn ical_validator_parse_event_rrule(
   uid: String,
   props: List(IcalRawProperty),
 ) -> Result(Option(RawRRule), IcalError) {
-  case ical_validator_collect_values(props, "RRULE") {
+  case list.filter(props, fn(prop) { prop.name == "RRULE" }) {
     [] -> Ok(None)
-    [single] ->
-      case rrule_parse_raw(input: single) {
+    [IcalRawProperty(raw_value: raw, ..)] ->
+      case rrule_parse_raw(input: raw) {
         Ok(parsed) -> Ok(Some(parsed))
-        Error(err) -> Error(IcalInvalidRRule(raw: single, error: err))
+        Error(error) -> Error(IcalInvalidRRule(raw: raw, error: error))
       }
     [_, _, ..] -> Error(IcalDuplicateRRule(component_uid: uid))
   }
@@ -5082,32 +4600,15 @@ fn ical_validator_find_value(
   props: List(IcalRawProperty),
   name: String,
 ) -> Option(String) {
-  case list.find(props, fn(p) { p.name == name }) {
-    Ok(prop) -> Some(prop.raw_value)
-    Error(Nil) -> None
-  }
-}
-
-fn ical_validator_collect_values(
-  props: List(IcalRawProperty),
-  name: String,
-) -> List(String) {
-  list.filter_map(props, fn(p) {
-    case p.name == name {
-      True -> Ok(p.raw_value)
-      False -> Error(Nil)
-    }
-  })
+  ical_validator_find_prop(props, name)
+  |> option.map(fn(prop) { prop.raw_value })
 }
 
 fn ical_validator_find_prop(
   props: List(IcalRawProperty),
   name: String,
 ) -> Option(IcalRawProperty) {
-  case list.find(props, fn(p) { p.name == name }) {
-    Ok(prop) -> Some(prop)
-    Error(Nil) -> None
-  }
+  list.find(props, fn(prop) { prop.name == name }) |> option.from_result
 }
 
 fn ical_validator_find_tzid(
@@ -5658,12 +5159,12 @@ pub fn ical_timezone_tzurl(tz: IcalTimezone) -> Option(String) {
 
 /// Read the timezone's STANDARD rules in their stored order.
 pub fn ical_timezone_standard(tz: IcalTimezone) -> List(IcalTimezoneRule) {
-  tz.standard_rev |> list.reverse |> list.map(fn(pair) { pair.0 })
+  ical_repeated_in_order(tz.standard_rev)
 }
 
 /// Read the timezone's DAYLIGHT rules in their stored order.
 pub fn ical_timezone_daylight(tz: IcalTimezone) -> List(IcalTimezoneRule) {
-  tz.daylight_rev |> list.reverse |> list.map(fn(pair) { pair.0 })
+  ical_repeated_in_order(tz.daylight_rev)
 }
 
 /// Read the timezone's extension-property name/value map.
@@ -7798,17 +7299,19 @@ pub fn builtin_event(
   Event(
     id: id,
     occurred_at: occurred_at,
-    source: event_builtin_body_derived_source(body, source_id),
+    source: Source(
+      kind: event_body_source_kind(body),
+      id: source_id,
+      name: None,
+    ),
     body: body,
-    metadata: event_metadata_empty(),
+    metadata: Metadata(
+      correlation_id: None,
+      causation_id: None,
+      trace_id: None,
+      attributes: dict.new(),
+    ),
   )
-}
-
-fn event_builtin_body_derived_source(
-  body: EventBody,
-  source_id: String,
-) -> Source {
-  event_source_new(kind: event_body_source_kind(body), id: source_id)
 }
 
 /// Derive the source classification of a built-in event body.
@@ -7981,13 +7484,25 @@ pub fn cron_options() -> CronOptions {
 /// // Error(CronOutOfRange(CronMinute, 0, 59, 90))
 /// ```
 pub fn cron_new(options: CronOptions) -> Result(Cron, CronValidationError) {
-  cron_validator_from_selectors(
-    minute: options.minute,
-    hour: options.hour,
-    day_of_month: options.day_of_month,
-    month: options.month,
-    day_of_week: options.day_of_week,
-  )
+  let check = cron_validator_check_selector
+  use minute <- result.try(check(cron_minute_rule, options.minute))
+  use hour <- result.try(check(cron_hour_rule, options.hour))
+  use day_of_month <- result.try(check(
+    cron_day_of_month_rule,
+    options.day_of_month,
+  ))
+  use month <- result.try(check(cron_month_rule, options.month))
+  use day_of_week <- result.try(check(
+    cron_day_of_week_rule,
+    options.day_of_week,
+  ))
+  cron_validator_validate_semantics(Cron(
+    minute:,
+    hour:,
+    day_of_month:,
+    month:,
+    day_of_week:,
+  ))
 }
 
 /// Return the validated selectors as ordinary cron options.
@@ -8174,7 +7689,7 @@ pub fn event_occurred_after(
   event: Event(body),
   after after: ValidDateTime,
 ) -> Bool {
-  internal_calendar_greater_than(event.occurred_at.value, after.value)
+  internal_calendar_less_than(after.value, event.occurred_at.value)
 }
 
 /// Return whether the event occurred strictly before the supplied civil time.
@@ -8191,7 +7706,7 @@ pub fn event_occurred_between(
   from from: ValidDateTime,
   until until: ValidDateTime,
 ) -> Bool {
-  internal_calendar_greater_or_equal(event.occurred_at.value, from.value)
+  internal_calendar_less_or_equal(from.value, event.occurred_at.value)
   && internal_calendar_less_or_equal(event.occurred_at.value, until.value)
 }
 
@@ -8232,8 +7747,22 @@ fn civil_position(value: DateTime) -> CivilPosition {
     )
     + value.date.day
     - 1
-  let time = value.time
-  CivilPosition(era, day, time.hours * 3600 + time.minutes * 60 + time.seconds)
+  CivilPosition(era, day, civil_second_of_day(value.time))
+}
+
+fn civil_second_of_day(time: calendar.TimeOfDay) -> Int {
+  time.hours * 3600 + time.minutes * 60 + time.seconds
+}
+
+// Exact in JavaScript only while the positions are less than about 700,000
+// eras apart.
+fn civil_seconds_between(from: CivilPosition, to: CivilPosition) -> Int {
+  { to.era - from.era }
+  * 12_622_780_800
+  + { to.day - from.day }
+  * 86_400
+  + to.second
+  - from.second
 }
 
 fn civil_days_before_year(year: Int) -> Int {
@@ -8299,18 +7828,16 @@ fn civil_join_year(era: Int, year: Int) -> Result(Int, ScheduleError) {
 }
 
 fn civil_datetime(position: CivilPosition) -> Result(DateTime, ScheduleError) {
-  let year_in_era = civil_year_in_era(position.day, 0, 399)
-  use year <- result.try(civil_join_year(position.era, year_in_era))
-  let day_of_year = position.day - civil_days_before_year(year_in_era)
-  let #(month, day) = civil_month_and_day(year_in_era, day_of_year)
-  Ok(DateTime(
-    calendar.Date(year, month, day),
+  let date = civil_cycle_date(position)
+  use year <- result.map(civil_join_year(position.era, date.year))
+  DateTime(
+    calendar.Date(..date, year:),
     civil_time(
       hour: position.second / 3600,
       minute: position.second % 3600 / 60,
       second: position.second % 60,
     ),
-  ))
+  )
 }
 
 fn civil_add_days_to_position(
@@ -8326,13 +7853,7 @@ fn civil_add_seconds(
   value: DateTime,
   seconds: Int,
 ) -> Result(DateTime, ScheduleError) {
-  let position = civil_position(value)
-  let #(days, seconds) = civil_divmod(seconds, 86_400)
-  let #(carry, second) = civil_divmod(position.second + seconds, 86_400)
-  civil_datetime(civil_add_days_to_position(
-    CivilPosition(..position, second: second),
-    days + carry,
-  ))
+  civil_datetime(civil_position_add_seconds(civil_position(value), seconds))
 }
 
 // Both operands are normalized before entering the doubling loop, so neither
@@ -8482,11 +8003,14 @@ fn recurrence_period_start(
     Minutely -> CivilPosition(..position, second: position.second / 60 * 60)
     Hourly -> CivilPosition(..position, second: position.second / 3600 * 3600)
     Daily -> CivilPosition(..position, second: 0)
-    Weekly ->
+    Weekly -> {
+      let days_since_monday =
+        { internal_calendar_day_of_week_number(date) + 6 } % 7
       civil_add_days_to_position(
         CivilPosition(..position, second: 0),
-        0 - rrule_evaluator_weekday_offset(calendar.day_of_week(date)),
+        0 - days_since_monday,
       )
+    }
     Monthly ->
       civil_position_month_start(
         position.era,
@@ -8943,19 +8467,29 @@ fn cron_search_days(
 fn cron_values(values: CronSelection) -> List(Int) {
   case values {
     SelectedCronValues(values) -> values
-    AnyCronValue(min, max) -> cron_validator_inclusive_range(min, max)
+    AnyCronValue(min, max) -> int_range(min, max)
   }
 }
 
-fn cron_day_matches(plan: CronPlan, candidate: DateTime) -> Bool {
-  cron_evaluator_matches_day(
-    plan,
-    cron_evaluator_int_set_contains(plan.day_of_month, candidate.date.day),
+fn cron_day_matches(plan: CronPlan, date: calendar.Date) -> Bool {
+  let day_of_month_matches =
+    cron_evaluator_int_set_contains(plan.day_of_month, date.day)
+  let day_of_week_matches =
     cron_evaluator_int_set_contains(
       plan.day_of_week,
-      internal_calendar_day_of_week_number(candidate.date),
-    ),
-  )
+      internal_calendar_day_of_week_number(date),
+    )
+  case plan.day_of_month, plan.day_of_week {
+    SelectedCronValues(_), SelectedCronValues(_) ->
+      day_of_month_matches || day_of_week_matches
+    // A wildcard contains every day, so only the restricted field decides.
+    AnyCronValue(..), _ | SelectedCronValues(_), AnyCronValue(..) ->
+      day_of_month_matches && day_of_week_matches
+  }
+}
+
+fn cron_month_matches(plan: CronPlan, date: calendar.Date) -> Bool {
+  cron_evaluator_int_set_contains(plan.month, calendar.month_to_int(date.month))
 }
 
 type SearchProgress {
@@ -9175,8 +8709,8 @@ fn ical_repeated_parsed(
   }
 }
 
-fn ical_repeated_in_order(values: List(#(a, PropertyForm))) -> List(a) {
-  values |> list.reverse |> list.map(fn(pair) { pair.0 })
+fn ical_repeated_in_order(values_rev: List(#(a, form))) -> List(a) {
+  values_rev |> list.reverse |> list.map(fn(pair) { pair.0 })
 }
 
 fn ical_timezone_rule_form(
@@ -9191,38 +8725,6 @@ fn ical_timezone_rule_form(
         ical_validator_value_form("DTSTART", start.parameters, start.raw_value),
       )
     None -> forms
-  }
-}
-
-fn cron_parse_step_range(
-  field: CronField,
-  base: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
-) -> Result(CronStepBase, CronValidationError) {
-  case string.split(base, "-") {
-    [start_text, end_text] if start_text != "" && end_text != "" -> {
-      use start <- result.try(cron_validator_parse_value(
-        field,
-        start_text,
-        min,
-        max,
-        aliases,
-      ))
-      use end <- result.try(cron_validator_parse_value(
-        field,
-        end_text,
-        min,
-        max,
-        aliases,
-      ))
-      case start <= end {
-        True -> Ok(CronStepRange(start, end))
-        False -> Error(CronInvalidRange(field, base))
-      }
-    }
-    _ -> Error(CronInvalidRange(field, base))
   }
 }
 
@@ -9270,7 +8772,7 @@ fn recurrence_matches(
 
   case
     internal_calendar_less_than(raw, plan.anchor)
-    || !rrule_evaluator_within_until(plan.end_condition, raw)
+    || recurrence_after_until(plan, civil_position(raw))
     || !rrule_evaluator_base_match(plan, raw)
   {
     True -> Ok(False)
@@ -9403,33 +8905,21 @@ fn cron_search_active_day(
   empty_days: Int,
   budget: SearchBudget,
 ) -> Result(SearchProgress, ScheduleError) {
-  use date <- result.try(civil_datetime(day))
+  use DateTime(date:, ..) <- result.try(civil_datetime(day))
   use budget <- result.try(search_spend(budget))
-  let matches =
-    cron_evaluator_int_set_contains(
-      plan.month,
-      calendar.month_to_int(date.date.month),
-    )
-    && cron_day_matches(plan, date)
-  case matches {
-    True -> {
-      cron_search_time(plan, boundary, day, budget)
-    }
+  let month_matches = cron_month_matches(plan, date)
+  case month_matches && cron_day_matches(plan, date) {
+    True -> cron_search_time(plan, boundary, day, budget)
     False -> {
       use budget <- result.try(search_spend(budget))
-      let next = case
-        cron_evaluator_int_set_contains(
-          plan.month,
-          calendar.month_to_int(date.date.month),
-        )
-      {
+      let next = case month_matches {
         True -> civil_add_days_to_position(day, 1)
         False ->
           civil_shift_period(
             civil_position_month_start(
               day.era,
               civil_year_in_era(day.day, 0, 399),
-              calendar.month_to_int(date.date.month),
+              calendar.month_to_int(date.month),
             ),
             Monthly,
             1,
@@ -9668,13 +9158,7 @@ fn recurrence_next_period(
           plan,
           civil_position_add_seconds(start, unit),
         )
-      let gap =
-        { bound.era - start.era }
-        * 12_622_780_800
-        + { bound.day - start.day }
-        * 86_400
-        + bound.second
-        - start.second
+      let gap = civil_seconds_between(start, bound)
       { gap - unit } / { plan.interval * unit } + 1
     }
     _ -> 1
@@ -9721,13 +9205,7 @@ fn recurrence_time_reachable(
     None -> True
     Some(unit) -> {
       let phase = recurrence_gcd(86_400, interval % { 86_400 / unit } * unit)
-      let anchor_second =
-        anchor.time.hours
-        * 3600
-        + anchor.time.minutes
-        * 60
-        + anchor.time.seconds
-      let first = anchor_second / unit * unit
+      let first = civil_second_of_day(anchor.time) / unit * unit
       let in_phase = fn(at) {
         civil_divmod(at / unit * unit - first, phase).1 == 0
       }
