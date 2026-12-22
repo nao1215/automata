@@ -5469,7 +5469,7 @@ pub fn ical_with_alarm_x_property(
 /// // Error(IcalPhysicalNewline("METHOD:PUBLISH\nOTHER"))
 /// ```
 pub fn ical_encode(cal: IcalCalendar) -> Result(String, IcalEncodeError) {
-  use lines <- result.try(list.try_map(
+  use lines <- result.map(list.try_map(
     ical_emitter_render_calendar(cal),
     ical_emit_line,
   ))
@@ -5477,52 +5477,41 @@ pub fn ical_encode(cal: IcalCalendar) -> Result(String, IcalEncodeError) {
   |> list.flat_map(ical_emitter_fold_line)
   |> list.map(fn(physical) { physical <> "\r\n" })
   |> string.concat
-  |> Ok
 }
 
 fn ical_emitter_render_calendar(cal: IcalCalendar) -> List(IcalEmission) {
   let forms = cal.forms
-  let header = [
-    IcalLine("BEGIN:VCALENDAR"),
-    ical_emitter_property(forms, "VERSION", ical_version(cal)),
-    ical_emitter_raw_text_property(forms, "PRODID", ical_product_id(cal)),
-  ]
-  let method_lines = case ical_method(cal) {
-    Some(m) -> [ical_emitter_property(forms, "METHOD", m)]
-    None -> []
-  }
-  let calscale_lines = case ical_calscale(cal) {
-    Some(s) -> [ical_emitter_property(forms, "CALSCALE", s)]
-    None -> []
-  }
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_calendar_x_properties(cal))
-  let tz_lines =
-    list.flat_map(ical_timezones(cal), ical_emitter_render_timezone)
-  let event_lines = list.flat_map(ical_events(cal), ical_emitter_render_event)
-  let todo_lines = list.flat_map(ical_todos(cal), ical_emitter_render_todo)
-  let journal_lines =
-    list.flat_map(ical_journals(cal), ical_emitter_render_journal)
-  let freebusy_lines =
-    list.flat_map(ical_freebusy(cal), ical_emitter_render_freebusy)
-  let unknown_lines =
-    list.flat_map(
-      ical_unknown_components(cal),
-      ical_emitter_render_unknown_component,
-    )
+  ical_emitter_component("VCALENDAR", [
+    [
+      ical_emitter_property(forms, "VERSION", cal.version),
+      ical_emitter_raw_text_property(forms, "PRODID", cal.product_id),
+    ],
+    ical_emitter_render_opt(forms, "METHOD", cal.method),
+    ical_emitter_render_opt(forms, "CALSCALE", cal.calscale),
+    ical_emitter_render_x_properties(forms, cal.x_properties),
+    list.flat_map(ical_timezones(cal), ical_emitter_render_timezone),
+    list.flat_map(ical_events(cal), ical_emitter_render_event),
+    list.flat_map(ical_todos(cal), ical_emitter_render_todo),
+    list.flat_map(ical_journals(cal), ical_emitter_render_journal),
+    list.flat_map(ical_freebusy(cal), ical_emitter_render_freebusy),
+    list.flat_map(ical_unknown_components(cal), fn(component) {
+      ical_emitter_render_raw_component(
+        component.kind,
+        component.properties,
+        component.children,
+      )
+    }),
+  ])
+}
 
+fn ical_emitter_component(
+  kind: String,
+  content: List(List(IcalEmission)),
+) -> List(IcalEmission) {
   list.flatten([
-    header,
-    method_lines,
-    calscale_lines,
-    x_lines,
-    tz_lines,
-    event_lines,
-    todo_lines,
-    journal_lines,
-    freebusy_lines,
-    unknown_lines,
-    [IcalLine("END:VCALENDAR")],
+    [IcalLine("BEGIN:" <> kind)],
+    list.flatten(content),
+    [IcalLine("END:" <> kind)],
   ])
 }
 
@@ -5540,426 +5529,173 @@ fn ical_emitter_render_x_properties(
 
 fn ical_emitter_render_event(event: IcalEvent) -> List(IcalEmission) {
   let forms = event.forms
-  let header = [
-    IcalLine("BEGIN:VEVENT"),
-    ical_emitter_property(forms, "UID", ical_event_uid(event)),
-    ical_emitter_render_dt_values(
-      ical_emitter_form_of(forms, "DTSTAMP"),
-      "DTSTAMP",
-      [ical_event_dtstamp(event)],
-      None,
-    ),
-  ]
-  let dtstart_lines =
+  let sequence = case event.sequence == 0 && !dict.has_key(forms, "SEQUENCE") {
+    True -> None
+    False -> Some(event.sequence)
+  }
+  ical_emitter_component("VEVENT", [
+    [ical_emitter_property(forms, "UID", event.uid)],
+    ical_emitter_render_dt_opt(forms, "DTSTAMP", Some(event.dtstamp), None),
     ical_emitter_render_dt_opt(
       forms,
       "DTSTART",
-      ical_event_dtstart(event),
-      ical_event_dtstart_tzid(event),
-    )
-  let dtend_lines =
+      event.dtstart,
+      event.dtstart_tzid,
+    ),
+    ical_emitter_render_dt_opt(forms, "DTEND", event.dtend, event.dtend_tzid),
+    ical_emitter_render_opt(forms, "DURATION", event.duration),
+    ical_emitter_render_text_opt(forms, "SUMMARY", event.summary),
+    ical_emitter_render_text_opt(forms, "DESCRIPTION", event.description),
+    ical_emitter_render_text_opt(forms, "LOCATION", event.location),
+    ical_emitter_render_opt(forms, "STATUS", event.status),
+    ical_emitter_render_opt(forms, "ORGANIZER", event.organizer),
+    ical_emitter_render_lines("ATTENDEE", event.attendees_rev),
+    ical_emitter_render_categories(event.categories_rev),
+    ical_emitter_render_opt(forms, "URL", event.url),
+    ical_emitter_render_dt_opt(forms, "CREATED", event.created, None),
     ical_emitter_render_dt_opt(
       forms,
-      "DTEND",
-      ical_event_dtend(event),
-      ical_event_dtend_tzid(event),
-    )
-  let duration_lines =
-    ical_emitter_render_opt(forms, "DURATION", ical_event_duration(event))
-  let summary_lines =
-    ical_emitter_render_text_opt(forms, "SUMMARY", ical_event_summary(event))
-  let description_lines =
-    ical_emitter_render_text_opt(
-      forms,
-      "DESCRIPTION",
-      ical_event_description(event),
-    )
-  let location_lines =
-    ical_emitter_render_text_opt(forms, "LOCATION", ical_event_location(event))
-  let status_lines =
-    ical_emitter_render_opt(forms, "STATUS", ical_event_status(event))
-  let organizer_lines =
-    ical_emitter_render_opt(forms, "ORGANIZER", ical_event_organizer(event))
-  let attendee_lines =
-    ical_emitter_render_lines("ATTENDEE", event.attendees_rev)
-  let categories_lines = ical_emitter_render_categories(event.categories_rev)
-  let url_lines = ical_emitter_render_opt(forms, "URL", ical_event_url(event))
-  let created_lines = case ical_event_created(event) {
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, "CREATED"),
-        "CREATED",
-        [dt],
-        None,
-      ),
-    ]
-    None -> []
-  }
-  let last_mod_lines = case ical_event_last_modified(event) {
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, "LAST-MODIFIED"),
-        "LAST-MODIFIED",
-        [dt],
-        None,
-      ),
-    ]
-    None -> []
-  }
-  let sequence = ical_event_sequence(event)
-  let sequence_lines = case sequence == 0 && !dict.has_key(forms, "SEQUENCE") {
-    True -> []
-    False -> [ical_emitter_property(forms, "SEQUENCE", int.to_string(sequence))]
-  }
-  let transp_lines =
-    ical_emitter_render_opt(forms, "TRANSP", ical_event_transparency(event))
-  let rrule_lines = case ical_event_rrule(event) {
-    Some(raw) -> [
-      ical_emitter_property(forms, "RRULE", ical_emitter_render_raw_rrule(raw)),
-    ]
-    None -> []
-  }
-  let rdate_lines = ical_emitter_render_dt_list("RDATE", event.rdates_rev)
-  let exdate_lines = ical_emitter_render_dt_list("EXDATE", event.exdates_rev)
-  let alarm_lines =
-    list.flat_map(ical_event_alarms(event), ical_emitter_render_alarm)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_event_x_properties(event))
-
-  list.flatten([
-    header,
-    dtstart_lines,
-    dtend_lines,
-    duration_lines,
-    summary_lines,
-    description_lines,
-    location_lines,
-    status_lines,
-    organizer_lines,
-    attendee_lines,
-    categories_lines,
-    url_lines,
-    created_lines,
-    last_mod_lines,
-    sequence_lines,
-    transp_lines,
-    rrule_lines,
-    rdate_lines,
-    exdate_lines,
-    alarm_lines,
-    x_lines,
-    [IcalLine("END:VEVENT")],
+      "LAST-MODIFIED",
+      event.last_modified,
+      None,
+    ),
+    ical_emitter_render_int_opt(forms, "SEQUENCE", sequence),
+    ical_emitter_render_opt(forms, "TRANSP", event.transparency),
+    ical_emitter_render_rrule_opt(forms, event.rrule),
+    ical_emitter_render_dt_list("RDATE", event.rdates_rev),
+    ical_emitter_render_dt_list("EXDATE", event.exdates_rev),
+    list.flat_map(ical_event_alarms(event), ical_emitter_render_alarm),
+    ical_emitter_render_x_properties(forms, event.x_properties),
   ])
 }
 
 fn ical_emitter_render_todo(t: IcalTodo) -> List(IcalEmission) {
   let forms = t.forms
-  let header = [
-    IcalLine("BEGIN:VTODO"),
-    ical_emitter_property(forms, "UID", ical_todo_uid(t)),
-    ical_emitter_render_dt_values(
-      ical_emitter_form_of(forms, "DTSTAMP"),
-      "DTSTAMP",
-      [ical_todo_dtstamp(t)],
-      None,
-    ),
-  ]
-  let dtstart_lines =
-    ical_emitter_render_dt_opt(forms, "DTSTART", ical_todo_dtstart(t), None)
-  let due_lines =
-    ical_emitter_render_dt_opt(forms, "DUE", ical_todo_due(t), None)
-  let completed_lines = case ical_todo_completed(t) {
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, "COMPLETED"),
-        "COMPLETED",
-        [dt],
-        None,
-      ),
-    ]
-    None -> []
-  }
-  let summary_lines =
-    ical_emitter_render_text_opt(forms, "SUMMARY", ical_todo_summary(t))
-  let description_lines =
-    ical_emitter_render_text_opt(forms, "DESCRIPTION", ical_todo_description(t))
-  let status_lines =
-    ical_emitter_render_opt(forms, "STATUS", ical_todo_status(t))
-  let percent_lines = case ical_todo_percent_complete(t) {
-    Some(n) -> [
-      ical_emitter_property(forms, "PERCENT-COMPLETE", int.to_string(n)),
-    ]
-    None -> []
-  }
-  let priority_lines = case ical_todo_priority(t) {
-    Some(n) -> [ical_emitter_property(forms, "PRIORITY", int.to_string(n))]
-    None -> []
-  }
-  let categories_lines = ical_emitter_render_categories(t.categories_rev)
-  let rrule_lines = case ical_todo_rrule(t) {
-    Some(raw) -> [
-      ical_emitter_property(forms, "RRULE", ical_emitter_render_raw_rrule(raw)),
-    ]
-    None -> []
-  }
-  let rdate_lines = ical_emitter_render_dt_list("RDATE", t.rdates_rev)
-  let exdate_lines = ical_emitter_render_dt_list("EXDATE", t.exdates_rev)
-  let alarm_lines =
-    list.flat_map(ical_todo_alarms(t), ical_emitter_render_alarm)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_todo_x_properties(t))
-
-  list.flatten([
-    header,
-    dtstart_lines,
-    due_lines,
-    completed_lines,
-    summary_lines,
-    description_lines,
-    status_lines,
-    percent_lines,
-    priority_lines,
-    categories_lines,
-    rrule_lines,
-    rdate_lines,
-    exdate_lines,
-    alarm_lines,
-    x_lines,
-    [IcalLine("END:VTODO")],
+  ical_emitter_component("VTODO", [
+    [ical_emitter_property(forms, "UID", t.uid)],
+    ical_emitter_render_dt_opt(forms, "DTSTAMP", Some(t.dtstamp), None),
+    ical_emitter_render_dt_opt(forms, "DTSTART", t.dtstart, None),
+    ical_emitter_render_dt_opt(forms, "DUE", t.due, None),
+    ical_emitter_render_dt_opt(forms, "COMPLETED", t.completed, None),
+    ical_emitter_render_text_opt(forms, "SUMMARY", t.summary),
+    ical_emitter_render_text_opt(forms, "DESCRIPTION", t.description),
+    ical_emitter_render_opt(forms, "STATUS", t.status),
+    ical_emitter_render_int_opt(forms, "PERCENT-COMPLETE", t.percent_complete),
+    ical_emitter_render_int_opt(forms, "PRIORITY", t.priority),
+    ical_emitter_render_categories(t.categories_rev),
+    ical_emitter_render_rrule_opt(forms, t.rrule),
+    ical_emitter_render_dt_list("RDATE", t.rdates_rev),
+    ical_emitter_render_dt_list("EXDATE", t.exdates_rev),
+    list.flat_map(ical_todo_alarms(t), ical_emitter_render_alarm),
+    ical_emitter_render_x_properties(forms, t.x_properties),
   ])
 }
 
-fn ical_emitter_render_journal(j: IcalJournal) -> List(IcalEmission) {
-  let forms = j.forms
-  let header = [
-    IcalLine("BEGIN:VJOURNAL"),
-    ical_emitter_property(forms, "UID", ical_journal_uid(j)),
-    ical_emitter_render_dt_values(
-      ical_emitter_form_of(forms, "DTSTAMP"),
-      "DTSTAMP",
-      [ical_journal_dtstamp(j)],
-      None,
-    ),
-  ]
-  let dtstart_lines =
-    ical_emitter_render_dt_opt(forms, "DTSTART", ical_journal_dtstart(j), None)
-  let summary_lines =
-    ical_emitter_render_text_opt(forms, "SUMMARY", ical_journal_summary(j))
-  let description_lines =
-    ical_emitter_render_text_opt(
-      forms,
-      "DESCRIPTION",
-      ical_journal_description(j),
-    )
-  let status_lines =
-    ical_emitter_render_opt(forms, "STATUS", ical_journal_status(j))
-  let categories_lines = ical_emitter_render_categories(j.categories_rev)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_journal_x_properties(j))
-
-  list.flatten([
-    header,
-    dtstart_lines,
-    summary_lines,
-    description_lines,
-    status_lines,
-    categories_lines,
-    x_lines,
-    [IcalLine("END:VJOURNAL")],
+fn ical_emitter_render_journal(journal: IcalJournal) -> List(IcalEmission) {
+  let forms = journal.forms
+  ical_emitter_component("VJOURNAL", [
+    [ical_emitter_property(forms, "UID", journal.uid)],
+    ical_emitter_render_dt_opt(forms, "DTSTAMP", Some(journal.dtstamp), None),
+    ical_emitter_render_dt_opt(forms, "DTSTART", journal.dtstart, None),
+    ical_emitter_render_text_opt(forms, "SUMMARY", journal.summary),
+    ical_emitter_render_text_opt(forms, "DESCRIPTION", journal.description),
+    ical_emitter_render_opt(forms, "STATUS", journal.status),
+    ical_emitter_render_categories(journal.categories_rev),
+    ical_emitter_render_x_properties(forms, journal.x_properties),
   ])
 }
 
-fn ical_emitter_render_freebusy(fb: IcalFreeBusy) -> List(IcalEmission) {
-  let forms = fb.forms
-  let header = [
-    IcalLine("BEGIN:VFREEBUSY"),
-    ical_emitter_property(forms, "UID", ical_freebusy_uid(fb)),
-    ical_emitter_render_dt_values(
-      ical_emitter_form_of(forms, "DTSTAMP"),
-      "DTSTAMP",
-      [ical_freebusy_dtstamp(fb)],
-      None,
-    ),
-  ]
-  let dtstart_lines =
+fn ical_emitter_render_freebusy(freebusy: IcalFreeBusy) -> List(IcalEmission) {
+  let forms = freebusy.forms
+  ical_emitter_component("VFREEBUSY", [
+    [ical_emitter_property(forms, "UID", freebusy.uid)],
+    ical_emitter_render_dt_opt(forms, "DTSTAMP", Some(freebusy.dtstamp), None),
+    ical_emitter_render_dt_opt(forms, "DTSTART", freebusy.dtstart, None),
+    ical_emitter_render_dt_opt(forms, "DTEND", freebusy.dtend, None),
+    ical_emitter_render_opt(forms, "ORGANIZER", freebusy.organizer),
+    ical_emitter_render_lines("ATTENDEE", freebusy.attendees_rev),
+    ical_emitter_render_lines("FREEBUSY", freebusy.freebusy_periods_rev),
+    ical_emitter_render_x_properties(forms, freebusy.x_properties),
+  ])
+}
+
+fn ical_emitter_render_timezone(timezone: IcalTimezone) -> List(IcalEmission) {
+  let forms = timezone.forms
+  ical_emitter_component("VTIMEZONE", [
+    [ical_emitter_property(forms, "TZID", timezone.tzid)],
     ical_emitter_render_dt_opt(
       forms,
-      "DTSTART",
-      ical_freebusy_dtstart(fb),
+      "LAST-MODIFIED",
+      timezone.last_modified,
       None,
-    )
-  let dtend_lines =
-    ical_emitter_render_dt_opt(forms, "DTEND", ical_freebusy_dtend(fb), None)
-  let organizer_lines =
-    ical_emitter_render_opt(forms, "ORGANIZER", ical_freebusy_organizer(fb))
-  let attendee_lines = ical_emitter_render_lines("ATTENDEE", fb.attendees_rev)
-  let period_lines =
-    ical_emitter_render_lines("FREEBUSY", fb.freebusy_periods_rev)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_freebusy_x_properties(fb))
-
-  list.flatten([
-    header,
-    dtstart_lines,
-    dtend_lines,
-    organizer_lines,
-    attendee_lines,
-    period_lines,
-    x_lines,
-    [IcalLine("END:VFREEBUSY")],
-  ])
-}
-
-fn ical_emitter_render_timezone(tz: IcalTimezone) -> List(IcalEmission) {
-  let forms = tz.forms
-  let header = [
-    IcalLine("BEGIN:VTIMEZONE"),
-    ical_emitter_property(forms, "TZID", ical_timezone_tzid(tz)),
-  ]
-  let last_mod_lines = case ical_timezone_last_modified(tz) {
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, "LAST-MODIFIED"),
-        "LAST-MODIFIED",
-        [dt],
-        None,
-      ),
-    ]
-    None -> []
-  }
-  let tzurl_lines = case ical_timezone_tzurl(tz) {
-    Some(v) -> [ical_emitter_property(forms, "TZURL", v)]
-    None -> []
-  }
-  let standard_lines =
-    list.flat_map(list.reverse(tz.standard_rev), fn(pair) {
-      ical_emitter_render_timezone_rule("STANDARD", pair.0, pair.1)
-    })
-  let daylight_lines =
-    list.flat_map(list.reverse(tz.daylight_rev), fn(pair) {
-      ical_emitter_render_timezone_rule("DAYLIGHT", pair.0, pair.1)
-    })
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_timezone_x_properties(tz))
-
-  list.flatten([
-    header,
-    last_mod_lines,
-    tzurl_lines,
-    standard_lines,
-    daylight_lines,
-    x_lines,
-    [IcalLine("END:VTIMEZONE")],
+    ),
+    ical_emitter_render_opt(forms, "TZURL", timezone.tzurl),
+    timezone.standard_rev
+      |> list.reverse
+      |> list.flat_map(ical_emitter_render_timezone_rule("STANDARD", _)),
+    timezone.daylight_rev
+      |> list.reverse
+      |> list.flat_map(ical_emitter_render_timezone_rule("DAYLIGHT", _)),
+    ical_emitter_render_x_properties(forms, timezone.x_properties),
   ])
 }
 
 fn ical_emitter_render_timezone_rule(
   kind: String,
-  rule: IcalTimezoneRule,
-  forms: Dict(String, PropertyForm),
+  rule_and_forms: #(IcalTimezoneRule, Dict(String, PropertyForm)),
 ) -> List(IcalEmission) {
-  let IcalTimezoneRule(
-    dtstart: dtstart,
-    tzoffsetfrom: from,
-    tzoffsetto: to,
-    rrule: rrule_opt,
-    tzname: tzname_opt,
-  ) = rule
-  let start_form = case dict.get(forms, "DTSTART") {
-    Ok(form) -> form
-    Error(Nil) -> PropertyForm(..ical_validator_utc_form, utc: False)
-  }
-  let header = [
-    IcalLine("BEGIN:" <> kind),
-    ical_emitter_render_dt_values(start_form, "DTSTART", [dtstart], None),
-    ical_emitter_property(forms, "TZOFFSETFROM", from),
-    ical_emitter_property(forms, "TZOFFSETTO", to),
-  ]
-  let rrule_lines = case rrule_opt {
-    Some(raw) -> [
-      ical_emitter_property(forms, "RRULE", ical_emitter_render_raw_rrule(raw)),
-    ]
-    None -> []
-  }
-  let tzname_lines = case tzname_opt {
-    Some(name) -> [ical_emitter_raw_text_property(forms, "TZNAME", name)]
-    None -> []
-  }
-  list.flatten([header, rrule_lines, tzname_lines, [IcalLine("END:" <> kind)]])
+  let #(rule, forms) = rule_and_forms
+  // DTSTART in a rule is local time unless the parsed property said otherwise.
+  let start_form =
+    dict.get(forms, "DTSTART")
+    |> result.unwrap(PropertyForm(..ical_validator_utc_form, utc: False))
+  ical_emitter_component(kind, [
+    [
+      IcalDateLine(start_form, "DTSTART", [rule.dtstart], None),
+      ical_emitter_property(forms, "TZOFFSETFROM", rule.tzoffsetfrom),
+      ical_emitter_property(forms, "TZOFFSETTO", rule.tzoffsetto),
+    ],
+    ical_emitter_render_rrule_opt(forms, rule.rrule),
+    case rule.tzname {
+      Some(name) -> [ical_emitter_raw_text_property(forms, "TZNAME", name)]
+      None -> []
+    },
+  ])
 }
 
 fn ical_emitter_render_alarm(alarm: IcalAlarm) -> List(IcalEmission) {
   let forms = alarm.forms
-  let header = [
-    IcalLine("BEGIN:VALARM"),
-    ical_emitter_property(forms, "ACTION", ical_alarm_action(alarm)),
-    ical_emitter_property(forms, "TRIGGER", ical_alarm_trigger(alarm)),
-  ]
-  let description_lines =
-    ical_emitter_render_text_opt(
-      forms,
-      "DESCRIPTION",
-      ical_alarm_description(alarm),
-    )
-  let summary_lines =
-    ical_emitter_render_text_opt(forms, "SUMMARY", ical_alarm_summary(alarm))
-  let repeat_lines = case ical_alarm_repeat(alarm) {
-    Some(n) -> [ical_emitter_property(forms, "REPEAT", int.to_string(n))]
-    None -> []
-  }
-  let duration_lines =
-    ical_emitter_render_opt(forms, "DURATION", ical_alarm_duration(alarm))
-  let attendee_lines =
-    ical_emitter_render_lines("ATTENDEE", alarm.attendees_rev)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_alarm_x_properties(alarm))
-
-  list.flatten([
-    header,
-    description_lines,
-    summary_lines,
-    repeat_lines,
-    duration_lines,
-    attendee_lines,
-    x_lines,
-    [IcalLine("END:VALARM")],
-  ])
-}
-
-fn ical_emitter_render_unknown_component(
-  uc: IcalUnknownComponent,
-) -> List(IcalEmission) {
-  let IcalUnknownComponent(kind: kind, properties: props, children: children) =
-    uc
-  let prop_lines = list.map(props, ical_emitter_render_raw_property)
-  let child_lines = list.flat_map(children, ical_emitter_render_raw_component)
-  list.flatten([
-    [IcalLine("BEGIN:" <> kind)],
-    prop_lines,
-    child_lines,
-    [IcalLine("END:" <> kind)],
+  ical_emitter_component("VALARM", [
+    [
+      ical_emitter_property(forms, "ACTION", alarm.action),
+      ical_emitter_property(forms, "TRIGGER", alarm.trigger),
+    ],
+    ical_emitter_render_text_opt(forms, "DESCRIPTION", alarm.description),
+    ical_emitter_render_text_opt(forms, "SUMMARY", alarm.summary),
+    ical_emitter_render_int_opt(forms, "REPEAT", alarm.repeat),
+    ical_emitter_render_opt(forms, "DURATION", alarm.duration),
+    ical_emitter_render_lines("ATTENDEE", alarm.attendees_rev),
+    ical_emitter_render_x_properties(forms, alarm.x_properties),
   ])
 }
 
 fn ical_emitter_render_raw_component(
-  comp: IcalRawComponent,
+  kind: String,
+  properties: List(IcalRawProperty),
+  children: List(IcalRawComponent),
 ) -> List(IcalEmission) {
-  let IcalRawComponent(kind: kind, properties: props, children: children, ..) =
-    comp
-  let prop_lines = list.map(props, ical_emitter_render_raw_property)
-  let child_lines = list.flat_map(children, ical_emitter_render_raw_component)
-  list.flatten([
-    [IcalLine("BEGIN:" <> kind)],
-    prop_lines,
-    child_lines,
-    [IcalLine("END:" <> kind)],
+  ical_emitter_component(kind, [
+    list.map(properties, fn(prop) {
+      IcalPropertyLine(prop.name, prop.parameters, prop.raw_value)
+    }),
+    list.flat_map(children, fn(child) {
+      ical_emitter_render_raw_component(
+        child.kind,
+        child.properties,
+        child.children,
+      )
+    }),
   ])
-}
-
-fn ical_emitter_render_raw_property(prop: IcalRawProperty) -> IcalEmission {
-  let IcalRawProperty(name: name, parameters: params, raw_value: value, ..) =
-    prop
-  IcalPropertyLine(name, params, value)
 }
 
 fn ical_emitter_quote_param_if_needed(value: String) -> String {
@@ -6025,9 +5761,28 @@ fn ical_emitter_render_opt(
   value: Option(String),
 ) -> List(IcalEmission) {
   case value {
-    Some(v) -> [ical_emitter_property(forms, name, v)]
+    Some(value) -> [ical_emitter_property(forms, name, value)]
     None -> []
   }
+}
+
+fn ical_emitter_render_int_opt(
+  forms: Dict(String, PropertyForm),
+  name: String,
+  value: Option(Int),
+) -> List(IcalEmission) {
+  ical_emitter_render_opt(forms, name, option.map(value, int.to_string))
+}
+
+fn ical_emitter_render_rrule_opt(
+  forms: Dict(String, PropertyForm),
+  rule: Option(RawRRule),
+) -> List(IcalEmission) {
+  ical_emitter_render_opt(
+    forms,
+    "RRULE",
+    option.map(rule, ical_emitter_render_raw_rrule),
+  )
 }
 
 fn ical_emitter_render_text_opt(
@@ -6045,47 +5800,36 @@ fn ical_emitter_render_text_opt(
 fn ical_emitter_render_dt_opt(
   forms: Dict(String, PropertyForm),
   name: String,
-  dt_opt: Option(DateTime),
-  tzid_opt: Option(String),
+  value: Option(DateTime),
+  tzid: Option(String),
 ) -> List(IcalEmission) {
-  case dt_opt {
+  case value {
     None -> []
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, name),
-        name,
-        [dt],
-        tzid_opt,
-      ),
+    Some(datetime) -> [
+      IcalDateLine(ical_emitter_form_of(forms, name), name, [datetime], tzid),
     ]
   }
 }
 
 fn ical_emitter_render_dt_list(
   name: String,
-  values: List(#(DateTime, PropertyForm)),
+  values_rev: List(#(DateTime, PropertyForm)),
 ) -> List(IcalEmission) {
-  values
-  |> list.reverse
-  |> list.map(fn(pair) { #(pair.1, pair.0) })
-  |> ical_emitter_group_by_form([])
-  |> list.map(fn(group) {
-    ical_emitter_render_dt_values(group.0, name, group.1, None)
-  })
+  use #(form, values) <- list.map(ical_emitter_group_by_form(values_rev, []))
+  IcalDateLine(form, name, values, None)
 }
 
+// Group neighbours that share a form. The values arrive newest first, and both
+// the groups and the values inside them come out in stored order.
 fn ical_emitter_group_by_form(
-  pairs: List(#(PropertyForm, a)),
+  values_rev: List(#(a, PropertyForm)),
   acc: List(#(PropertyForm, List(a))),
 ) -> List(#(PropertyForm, List(a))) {
-  case pairs, acc {
-    [], _ ->
-      list.reverse(
-        list.map(acc, fn(group) { #(group.0, list.reverse(group.1)) }),
-      )
-    [#(form, value), ..rest], [#(current, values), ..done] if form == current ->
+  case values_rev, acc {
+    [], _ -> acc
+    [#(value, form), ..rest], [#(current, values), ..done] if form == current ->
       ical_emitter_group_by_form(rest, [#(current, [value, ..values]), ..done])
-    [#(form, value), ..rest], _ ->
+    [#(value, form), ..rest], _ ->
       ical_emitter_group_by_form(rest, [#(form, [value]), ..acc])
   }
 }
@@ -6122,7 +5866,9 @@ fn ical_emitter_format_dt_values(
   let render = case is_date, is_local {
     True, _ -> ical_emitter_render_date
     False, True -> ical_emitter_render_datetime
-    False, False -> ical_emitter_render_datetime_utc
+    False, False -> fn(datetime) {
+      ical_emitter_render_datetime(datetime) <> "Z"
+    }
   }
   name
   <> ical_emitter_render_parameters(params)
@@ -6144,54 +5890,35 @@ fn ical_emitter_render_lines(
 }
 
 fn ical_emitter_render_categories(
-  categories: List(#(String, PropertyForm)),
+  categories_rev: List(#(String, PropertyForm)),
 ) -> List(IcalEmission) {
-  categories
-  |> list.reverse
-  |> list.map(fn(pair) { #(pair.1, pair.0) })
-  |> ical_emitter_group_by_form([])
-  |> list.map(fn(group) {
-    IcalPropertyLine(
-      "CATEGORIES",
-      group.0.parameters,
-      string.join(list.map(group.1, ical_emitter_escape_text), ","),
-    )
-  })
+  use #(form, values) <- list.map(
+    ical_emitter_group_by_form(categories_rev, []),
+  )
+  IcalPropertyLine(
+    "CATEGORIES",
+    form.parameters,
+    string.join(list.map(values, ical_emitter_escape_text), ","),
+  )
 }
 
 fn ical_emitter_render_raw_rrule(raw: RawRRule) -> String {
-  let RawRRule(parts: parts) = raw
-  parts
-  |> list.map(fn(p) {
-    let RawRulePart(name: name, value: value) = p
-    name <> "=" <> value
-  })
+  raw.parts
+  |> list.map(fn(part) { part.name <> "=" <> part.value })
   |> string.join(";")
 }
 
-fn ical_emitter_render_date(dt: DateTime) -> String {
-  let calendar.Date(year: y, month: month, day: d) = dt.date
-  let mo = calendar.month_to_int(month)
-  ical_wire_year(y) <> internal_digits_pad2(mo) <> internal_digits_pad2(d)
+fn ical_emitter_render_date(datetime: DateTime) -> String {
+  let calendar.Date(year:, month:, day:) = datetime.date
+  ical_wire_year(year)
+  <> internal_digits_pad2(calendar.month_to_int(month))
+  <> internal_digits_pad2(day)
 }
 
-fn ical_emitter_render_datetime(dt: DateTime) -> String {
-  let DateTime(date: date, time: time) = dt
-  let calendar.Date(year: y, month: month, day: d) = date
-  let mo = calendar.month_to_int(month)
-  let calendar.TimeOfDay(hours: h, minutes: mi, seconds: s, nanoseconds: _) =
-    time
-  ical_wire_year(y)
-  <> internal_digits_pad2(mo)
-  <> internal_digits_pad2(d)
+fn ical_emitter_render_datetime(datetime: DateTime) -> String {
+  ical_emitter_render_date(datetime)
   <> "T"
-  <> internal_digits_pad2(h)
-  <> internal_digits_pad2(mi)
-  <> internal_digits_pad2(s)
-}
-
-fn ical_emitter_render_datetime_utc(dt: DateTime) -> String {
-  ical_emitter_render_datetime(dt) <> "Z"
+  <> internal_digits_time(datetime.time)
 }
 
 fn ical_emitter_escape_text(s: String) -> String {
@@ -7931,15 +7658,6 @@ fn ical_admit_date(
     True -> Error(IcalYearNotRepresentable(name, value.date.year))
     False -> Ok(Nil)
   }
-}
-
-fn ical_emitter_render_dt_values(
-  form: PropertyForm,
-  name: String,
-  values: List(DateTime),
-  tzid: Option(String),
-) -> IcalEmission {
-  IcalDateLine(form, name, values, tzid)
 }
 
 fn ical_wire_year(year: Int) -> String {
