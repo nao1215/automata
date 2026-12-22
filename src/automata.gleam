@@ -7203,30 +7203,16 @@ fn recurrence_find(
     False -> {
       let start = recurrence_period_start(plan, target)
       let remainder = recurrence_period_remainder(plan, target)
-      case remainder == 0 {
-        True ->
-          recurrence_search_periods(
-            plan,
-            boundary,
-            start,
-            0,
-            recurrence_cycle(plan),
-            budget,
-          )
+      use #(start, budget) <- result.try(case remainder == 0 {
+        True -> Ok(#(start, budget))
         False -> {
-          use budget <- result.try(search_spend(budget))
-          let next =
-            civil_shift_period(start, plan.frequency, plan.interval - remainder)
-          recurrence_search_periods(
-            plan,
-            boundary,
-            next,
-            0,
-            recurrence_cycle(plan),
-            budget,
-          )
+          use budget <- result.map(search_spend(budget))
+          let steps = plan.interval - remainder
+          #(civil_shift_period(start, plan.frequency, steps), budget)
         }
-      }
+      })
+      let cycle = recurrence_cycle(plan)
+      recurrence_search_periods(plan, boundary, start, 0, cycle, budget)
     }
   }
 }
@@ -7314,6 +7300,14 @@ fn recurrence_first_time(
           }
       }
   }
+}
+
+fn recurrence_first_allowed_time(
+  plan: RecurrencePlan,
+  low: Int,
+  high: Int,
+) -> Option(Int) {
+  recurrence_first_time(plan.by_hour, plan.by_minute, plan.seconds, low, high)
 }
 
 fn recurrence_first_minute(
@@ -7523,14 +7517,51 @@ fn recurrence_inspect_period(
   case empty_periods >= cycle || recurrence_after_until(plan, start) {
     True -> Ok(SearchFinished(None, budget))
     False -> {
-      recurrence_scan_active_period(
+      // A virtual period may start just before the minimum representable year.
+      // Only its candidates need materializing; future periods above the
+      // maximum have no representable candidate, and must report an explicit
+      // failure.
+      let #(target, _) = boundary_position(boundary)
+      use Nil <- result.try(case civil_position_compare(start, target) {
+        Gt -> civil_datetime(start) |> result.replace(Nil)
+        Lt | Eq -> Ok(Nil)
+      })
+      let #(end, ends_at_until) = recurrence_period_end(plan, start)
+      use scan <- result.try(recurrence_scan_period(
         plan,
         boundary,
         start,
+        end,
+        CivilPosition(..start, second: 0),
+        False,
+        budget,
+      ))
+      recurrence_after_scan(
+        plan,
+        start,
         empty_periods,
         cycle,
-        budget,
+        ends_at_until,
+        scan,
       )
+    }
+  }
+}
+
+// The exclusive end of the period, and whether UNTIL cuts it short.
+fn recurrence_period_end(
+  plan: RecurrencePlan,
+  start: CivilPosition,
+) -> #(CivilPosition, Bool) {
+  let end = civil_shift_period(start, plan.frequency, 1)
+  case recurrence_until_position(plan) {
+    None -> #(end, False)
+    Some(limit) -> {
+      let after_limit = civil_position_add_seconds(limit, 1)
+      case civil_position_compare(after_limit, end) {
+        Lt | Eq -> #(after_limit, True)
+        Gt -> #(end, False)
+      }
     }
   }
 }
@@ -7545,9 +7576,43 @@ fn cron_inspect_day(
   case empty_days >= 146_097 {
     True -> Ok(SearchFinished(None, budget))
     False -> {
-      cron_search_active_day(plan, boundary, day, empty_days, budget)
+      use DateTime(date:, ..) <- result.try(civil_datetime(day))
+      use budget <- result.try(search_spend(budget))
+      case cron_month_matches(plan, date), cron_day_matches(plan, date) {
+        True, True -> cron_search_time(plan, boundary, day, budget)
+        True, False ->
+          cron_skip_to(
+            day,
+            civil_add_days_to_position(day, 1),
+            empty_days,
+            budget,
+          )
+        False, _ ->
+          cron_skip_to(day, cron_next_month_start(day), empty_days, budget)
+      }
     }
   }
+}
+
+fn cron_skip_to(
+  day: CivilPosition,
+  next: CivilPosition,
+  empty_days: Int,
+  budget: SearchBudget,
+) -> Result(SearchProgress, ScheduleError) {
+  use budget <- result.map(search_spend(budget))
+  let skipped = { next.era - day.era } * 146_097 + next.day - day.day
+  SearchContinue(next, empty_days + skipped, budget)
+}
+
+fn cron_next_month_start(day: CivilPosition) -> CivilPosition {
+  let date = civil_cycle_date(day)
+  civil_position_month_start(
+    day.era,
+    date.year,
+    calendar.month_to_int(date.month),
+  )
+  |> civil_shift_period(Monthly, 1)
 }
 
 fn recurrence_inspect_day(
@@ -7559,18 +7624,32 @@ fn recurrence_inspect_day(
   has_candidate: Bool,
   budget: SearchBudget,
 ) -> Result(ScanProgress, ScheduleError) {
-  case civil_position_compare(day, end) != Lt {
-    True -> Ok(ScanFinished(PeriodScan(None, !has_candidate, budget)))
-    False -> {
-      recurrence_scan_active_day(
-        plan,
-        boundary,
-        start,
-        end,
-        day,
-        has_candidate,
-        budget,
-      )
+  case civil_position_compare(day, end) {
+    Eq | Gt -> Ok(ScanFinished(PeriodScan(None, !has_candidate, budget)))
+    Lt -> {
+      use budget <- result.try(search_spend(budget))
+      let low = case day.era == start.era && day.day == start.day {
+        True -> start.second
+        False -> 0
+      }
+      let high = case day.era == end.era && day.day == end.day {
+        True -> end.second
+        False -> 86_400
+      }
+      let first = case
+        rrule_evaluator_day_matches(plan, civil_cycle_date(day))
+      {
+        True -> recurrence_first_allowed_time(plan, low, high)
+        False -> None
+      }
+      case first {
+        Some(first) ->
+          recurrence_compare_time(plan, boundary, day, low, high, first, budget)
+        None -> {
+          let next_day = civil_add_days_to_position(day, 1)
+          Ok(ScanContinue(next_day, has_candidate, budget))
+        }
+      }
     }
   }
 }
@@ -7813,45 +7892,6 @@ fn recurrence_step(
   }
 }
 
-fn recurrence_scan_active_period(
-  plan: RecurrencePlan,
-  boundary: Boundary,
-  start: CivilPosition,
-  empty_periods: Int,
-  cycle: Int,
-  budget: SearchBudget,
-) -> Result(SearchProgress, ScheduleError) {
-  // A virtual period may start just before the minimum representable year.
-  // Only its candidates need materializing; future periods above the maximum
-  // have no representable candidate, and must report an explicit failure.
-  let #(target, _) = boundary_position(boundary)
-  use _ <- result.try(case civil_position_compare(start, target) == Gt {
-    True -> civil_datetime(start) |> result.map(fn(_) { Nil })
-    False -> Ok(Nil)
-  })
-  let end = civil_shift_period(start, plan.frequency, 1)
-  let #(end, ends_at_until) = case recurrence_until_position(plan) {
-    None -> #(end, False)
-    Some(limit) -> {
-      let after_limit = civil_position_add_seconds(limit, 1)
-      case civil_position_compare(after_limit, end) != Gt {
-        True -> #(after_limit, True)
-        False -> #(end, False)
-      }
-    }
-  }
-  use scan <- result.try(recurrence_scan_period(
-    plan,
-    boundary,
-    start,
-    end,
-    CivilPosition(..start, second: 0),
-    False,
-    budget,
-  ))
-  recurrence_after_scan(plan, start, empty_periods, cycle, ends_at_until, scan)
-}
-
 fn recurrence_after_scan(
   plan: RecurrencePlan,
   start: CivilPosition,
@@ -7878,39 +7918,6 @@ fn recurrence_after_scan(
           Ok(SearchContinue(next, empty_periods + periods - 1, budget))
         }
       }
-    }
-  }
-}
-
-fn cron_search_active_day(
-  plan: CronPlan,
-  boundary: Boundary,
-  day: CivilPosition,
-  empty_days: Int,
-  budget: SearchBudget,
-) -> Result(SearchProgress, ScheduleError) {
-  use DateTime(date:, ..) <- result.try(civil_datetime(day))
-  use budget <- result.try(search_spend(budget))
-  let month_matches = cron_month_matches(plan, date)
-  case month_matches && cron_day_matches(plan, date) {
-    True -> cron_search_time(plan, boundary, day, budget)
-    False -> {
-      use budget <- result.try(search_spend(budget))
-      let next = case month_matches {
-        True -> civil_add_days_to_position(day, 1)
-        False ->
-          civil_shift_period(
-            civil_position_month_start(
-              day.era,
-              civil_year_in_era(day.day, 0, 399),
-              calendar.month_to_int(date.month),
-            ),
-            Monthly,
-            1,
-          )
-      }
-      let skipped = { next.era - day.era } * 146_097 + next.day - day.day
-      Ok(SearchContinue(next, empty_days + skipped, budget))
     }
   }
 }
@@ -7954,62 +7961,6 @@ fn cron_search_time(
   }
 }
 
-fn recurrence_scan_active_day(
-  plan: RecurrencePlan,
-  boundary: Boundary,
-  start: CivilPosition,
-  end: CivilPosition,
-  day: CivilPosition,
-  has_candidate: Bool,
-  budget: SearchBudget,
-) -> Result(ScanProgress, ScheduleError) {
-  use budget <- result.try(search_spend(budget))
-  let date = civil_cycle_date(day)
-  case rrule_evaluator_day_matches(plan, date) {
-    False ->
-      Ok(ScanContinue(civil_add_days_to_position(day, 1), has_candidate, budget))
-    True -> {
-      recurrence_scan_times(
-        plan,
-        boundary,
-        start,
-        end,
-        day,
-        has_candidate,
-        budget,
-      )
-    }
-  }
-}
-
-fn recurrence_scan_times(
-  plan: RecurrencePlan,
-  boundary: Boundary,
-  start: CivilPosition,
-  end: CivilPosition,
-  day: CivilPosition,
-  has_candidate: Bool,
-  budget: SearchBudget,
-) -> Result(ScanProgress, ScheduleError) {
-  let low = case day.era == start.era && day.day == start.day {
-    True -> start.second
-    False -> 0
-  }
-  let high = case day.era == end.era && day.day == end.day {
-    True -> end.second
-    False -> 86_400
-  }
-  case
-    recurrence_first_time(plan.by_hour, plan.by_minute, plan.seconds, low, high)
-  {
-    None ->
-      Ok(ScanContinue(civil_add_days_to_position(day, 1), has_candidate, budget))
-    Some(first) -> {
-      recurrence_compare_time(plan, boundary, day, low, high, first, budget)
-    }
-  }
-}
-
 fn recurrence_compare_time(
   plan: RecurrencePlan,
   boundary: Boundary,
@@ -8023,39 +7974,25 @@ fn recurrence_compare_time(
   let first = CivilPosition(..day, second: first)
   let anchor = civil_position(plan.anchor)
   let #(target, exclusive) = boundary_position(boundary)
-  let target = case civil_position_compare(target, anchor) {
-    Lt -> anchor
-    Eq | Gt ->
-      civil_position_add_seconds(target, case exclusive {
-        True -> 1
-        False -> 0
-      })
+  let target = case civil_position_compare(target, anchor), exclusive {
+    Lt, _ -> anchor
+    Eq, True | Gt, True -> civil_position_add_seconds(target, 1)
+    Eq, False | Gt, False -> target
   }
-  case civil_position_compare(first, target) != Lt {
-    True -> Ok(ScanFinished(PeriodScan(Some(first), False, budget)))
-    False -> {
+  case civil_position_compare(first, target) {
+    Eq | Gt -> Ok(ScanFinished(PeriodScan(Some(first), False, budget)))
+    Lt -> {
       let next_day = civil_add_days_to_position(day, 1)
-      let eligible = case civil_position_compare(target, next_day) != Lt {
-        True -> None
-        False ->
-          recurrence_first_time(
-            plan.by_hour,
-            plan.by_minute,
-            plan.seconds,
-            int.max(low, target.second),
-            high,
-          )
+      let eligible = case civil_position_compare(target, next_day) {
+        Eq | Gt -> None
+        Lt ->
+          recurrence_first_allowed_time(plan, int.max(low, target.second), high)
       }
       case eligible {
         Some(second) -> {
-          use budget <- result.try(search_spend(budget))
-          Ok(
-            ScanFinished(PeriodScan(
-              Some(CivilPosition(..day, second: second)),
-              False,
-              budget,
-            )),
-          )
+          use budget <- result.map(search_spend(budget))
+          let found = CivilPosition(..day, second:)
+          ScanFinished(PeriodScan(Some(found), False, budget))
         }
         None -> Ok(ScanContinue(next_day, True, budget))
       }
@@ -8156,22 +8093,13 @@ fn recurrence_candidate_bound(
   plan: RecurrencePlan,
   from: CivilPosition,
 ) -> CivilPosition {
-  let next_day = CivilPosition(..civil_add_days_to_position(from, 1), second: 0)
-  case rrule_evaluator_day_matches(plan, civil_cycle_date(from)) {
-    False -> next_day
-    True ->
-      case
-        recurrence_first_time(
-          plan.by_hour,
-          plan.by_minute,
-          plan.seconds,
-          from.second,
-          86_400,
-        )
-      {
-        Some(second) -> CivilPosition(..from, second: second)
-        None -> next_day
-      }
+  let allowed = case rrule_evaluator_day_matches(plan, civil_cycle_date(from)) {
+    True -> recurrence_first_allowed_time(plan, from.second, 86_400)
+    False -> None
+  }
+  case allowed {
+    Some(second) -> CivilPosition(..from, second:)
+    None -> CivilPosition(..civil_add_days_to_position(from, 1), second: 0)
   }
 }
 
