@@ -665,59 +665,27 @@ fn retry_finish_decision(
   }
 }
 
-fn filesystem_diff_diff(
-  prev prev: Snapshot,
-  curr curr: Snapshot,
-  watch watch: Set(Op),
-) -> List(WatchEvent) {
-  // A watch without Rename gets the Remove and Create pair, so a move is
-  // still visible to a Create or Remove subscriber.
-  let fold_renames = set.contains(watch, Rename)
-  let renames = case fold_renames {
-    True -> filesystem_diff_detect_renames(prev, curr)
-    False -> dict.new()
-  }
-  let suppressed_old_paths =
-    filesystem_diff_renames_suppressed_paths(renames, curr)
-  let union = filesystem_diff_path_union(prev, curr)
-
-  union
-  |> list.filter_map(fn(key) {
-    case set.contains(suppressed_old_paths, key) {
-      True -> Error(Nil)
-      False ->
-        filesystem_diff_build_event_for(key, prev, curr, renames)
-        |> filesystem_diff_apply_op_mask(watch)
-    }
-  })
-  |> list.sort(fn(a, b) {
-    string.compare(
-      path_to_string(path: filesystem_event_path(event: a)),
-      path_to_string(path: filesystem_event_path(event: b)),
-    )
-  })
-}
-
 fn filesystem_diff_compare_entry(
   old old: Option(Entry),
   new new: Option(Entry),
 ) -> Set(Op) {
   case old, new {
     None, None -> set.new()
-    None, Some(e) -> filesystem_diff_ops_for_creation(e)
+    None, Some(new) -> filesystem_diff_ops_for_creation(new)
     Some(_), None -> set.from_list([Remove])
-    Some(o), Some(n) ->
-      case entry_kind(entry: o) == entry_kind(entry: n) {
-        False -> set.from_list([Remove, Create])
-        True -> filesystem_diff_ops_for_modification(o, n)
+    Some(old), Some(new) ->
+      case old.file_id, new.file_id {
+        // A changed identity is a replacement even when metadata is unchanged.
+        // apply_rename folds this pair only if this path is a rename
+        // destination.
+        Some(old_id), Some(new_id) if old_id != new_id ->
+          set.insert(filesystem_diff_ops_for_creation(new), Remove)
+        Some(_), _ | None, _ ->
+          case old.kind == new.kind {
+            False -> set.from_list([Remove, Create])
+            True -> filesystem_diff_ops_for_modification(old, new)
+          }
       }
-  }
-}
-
-fn filesystem_diff_replaced(old: Entry, new: Entry) -> Bool {
-  case entry_file_id(entry: old), entry_file_id(entry: new) {
-    Some(old_id), Some(new_id) -> old_id != new_id
-    _, _ -> False
   }
 }
 
@@ -757,40 +725,17 @@ fn filesystem_diff_build_event_for(
   prev: Snapshot,
   curr: Snapshot,
   renames: Dict(String, NormalizedPath),
+  observing: Set(Op),
 ) -> Result(WatchEvent, Nil) {
   let prev_entry = filesystem_snapshot_lookup_by_key(prev, key)
   let curr_entry = filesystem_snapshot_lookup_by_key(curr, key)
-  let base_ops = case prev_entry, curr_entry {
-    // A changed identity is a replacement even when metadata is unchanged.
-    // apply_rename folds this pair only if this path is a rename destination.
-    Some(o), Some(n) ->
-      case filesystem_diff_replaced(o, n) {
-        True -> set.insert(filesystem_diff_ops_for_creation(n), Remove)
-        False -> filesystem_diff_compare_entry(old: prev_entry, new: curr_entry)
-      }
-    _, _ -> filesystem_diff_compare_entry(old: prev_entry, new: curr_entry)
-  }
-  let #(final_ops, renamed_from) =
+  let base_ops = filesystem_diff_compare_entry(old: prev_entry, new: curr_entry)
+  let #(ops, renamed_from) =
     filesystem_diff_apply_rename(key, base_ops, prev, curr_entry, renames)
-  case set.size(final_ops) == 0 {
-    True -> Error(Nil)
-    False -> {
-      let target_path = filesystem_diff_primary_path(curr_entry, prev_entry)
-      case target_path {
-        None -> Error(Nil)
-        Some(p) ->
-          case
-            filesystem_event(
-              path: p,
-              ops: final_ops,
-              renamed_from: renamed_from,
-            )
-          {
-            Ok(ev) -> Ok(ev)
-            Error(_) -> Error(Nil)
-          }
-      }
-    }
+  let observed = set.intersection(ops, observing)
+  case option.or(curr_entry, prev_entry), set.is_empty(observed) {
+    Some(entry), False -> Ok(WatchEvent(entry.path, observed, renamed_from))
+    Some(_), True | None, _ -> Error(Nil)
   }
 }
 
@@ -820,38 +765,6 @@ fn filesystem_diff_apply_rename(
           let with_rename = set.insert(modification_ops, Rename)
           #(with_rename, Some(from))
         }
-      }
-  }
-}
-
-fn filesystem_diff_apply_op_mask(
-  result: Result(WatchEvent, Nil),
-  watch: Set(Op),
-) -> Result(WatchEvent, Nil) {
-  use event <- result.try(result)
-  let masked = set.intersection(event.ops, watch)
-  case set.is_empty(masked) {
-    True -> Error(Nil)
-    False -> {
-      let renamed_from = case set.contains(masked, Rename) {
-        True -> event.renamed_from
-        False -> None
-      }
-      Ok(WatchEvent(event.path, masked, renamed_from))
-    }
-  }
-}
-
-fn filesystem_diff_primary_path(
-  curr_entry: Option(Entry),
-  prev_entry: Option(Entry),
-) -> Option(NormalizedPath) {
-  case curr_entry {
-    Some(e) -> Some(entry_path(entry: e))
-    None ->
-      case prev_entry {
-        Some(e) -> Some(entry_path(entry: e))
-        None -> None
       }
   }
 }
@@ -1634,57 +1547,6 @@ pub type DateTimeError {
   DateTimeYearOutOfRange(year: Int)
 }
 
-fn schedule_ast_try_datetime(
-  year year: Int,
-  month month: Int,
-  day day: Int,
-  hour hour: Int,
-  minute minute: Int,
-  second second: Int,
-) -> Result(DateTime, DateTimeError) {
-  case schedule_ast_is_valid_date_components(year, month, day) {
-    False -> Error(InvalidDate(year, month, day))
-    True ->
-      case schedule_ast_is_valid_time_components(hour, minute, second) {
-        False -> Error(InvalidTime(hour, minute, second, 0))
-        True -> {
-          use valid_month <- result.try(
-            calendar.month_from_int(month)
-            |> result.replace_error(InvalidDate(year, month, day)),
-          )
-          Ok(DateTime(
-            calendar.Date(year, valid_month, day),
-            civil_time(hour: hour, minute: minute, second: second),
-          ))
-        }
-      }
-  }
-}
-
-fn schedule_ast_is_valid_date_components(
-  year: Int,
-  month: Int,
-  day: Int,
-) -> Bool {
-  month >= 1
-  && month <= 12
-  && day >= 1
-  && day <= internal_gregorian_days_in_month(year, month)
-}
-
-fn schedule_ast_is_valid_time_components(
-  hour: Int,
-  minute: Int,
-  second: Int,
-) -> Bool {
-  hour >= 0
-  && hour <= 23
-  && minute >= 0
-  && minute <= 59
-  && second >= 0
-  && second <= 59
-}
-
 fn schedule_ast_to_string(datetime: DateTime) -> String {
   internal_digits_pad4(datetime.date.year)
   <> "-"
@@ -2030,11 +1892,8 @@ fn cron_validator_schedule_possible(
     )
 
   list.any(months, fn(month) {
-    let maximum = internal_gregorian_days_in_month(2024, month)
+    let maximum = internal_gregorian_longest_month(month)
     list.any(days, fn(day) { day <= maximum })
-    || list.any(days, fn(day) {
-      internal_gregorian_days_in_month(2025, month) >= day
-    })
   })
 }
 
@@ -2195,7 +2054,7 @@ fn cron_validator_parse_value(
   case parse_digits(value) {
     Ok(number) -> cron_validator_ensure_range(field, number, min, max)
     Error(Nil) ->
-      case cron_validator_parse_alias(field, value, aliases) {
+      case cron_validator_parse_alias(value, aliases) {
         Ok(number) -> cron_validator_ensure_range(field, number, min, max)
         Error(Nil) ->
           case cron_validator_has_reserved_quartz_syntax(value) {
@@ -2234,7 +2093,6 @@ fn cron_validator_ensure_range(
 }
 
 fn cron_validator_parse_alias(
-  _field: CronField,
   value: String,
   aliases: CronAliases,
 ) -> Result(Int, Nil) {
@@ -2494,7 +2352,7 @@ fn cron_evaluator_matches(plan plan: CronPlan, at at: DateTime) -> Bool {
   let day_of_week_match =
     cron_evaluator_int_set_contains(
       plan.day_of_week,
-      internal_calendar_day_of_week_number(at),
+      internal_calendar_day_of_week_number(at.date),
     )
 
   // UNIX cron is minute-granular per POSIX — the five fields are minute /
@@ -2615,20 +2473,12 @@ pub fn source_kind_to_string(kind: SourceKind) -> String {
   }
 }
 
-fn internal_gregorian_is_leap_year(year: Int) -> Bool {
-  let by_4 = internal_gregorian_modulo(year, 4)
-  let by_100 = internal_gregorian_modulo(year, 100)
-  let by_400 = internal_gregorian_modulo(year, 400)
-
-  by_400 == 0 || { by_4 == 0 && by_100 != 0 }
-}
-
 fn internal_gregorian_days_in_month(year: Int, month: Int) -> Int {
   case month {
     1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
     4 | 6 | 9 | 11 -> 30
     2 ->
-      case internal_gregorian_is_leap_year(year) {
+      case calendar.is_leap_year(year) {
         True -> 29
         False -> 28
       }
@@ -2636,8 +2486,8 @@ fn internal_gregorian_days_in_month(year: Int, month: Int) -> Int {
   }
 }
 
-fn internal_gregorian_modulo(dividend: Int, divisor: Int) -> Int {
-  int.modulo(dividend, by: divisor) |> result.unwrap(0)
+fn internal_gregorian_longest_month(month: Int) -> Int {
+  internal_gregorian_days_in_month(2024, month)
 }
 
 fn internal_digits_pad2(value: Int) -> String {
@@ -2691,35 +2541,23 @@ fn internal_calendar_equals(left: DateTime, right: DateTime) -> Bool {
   internal_calendar_compare(left, right) == Eq
 }
 
-fn internal_calendar_is_valid_date(date: calendar.Date) -> Bool {
-  calendar.month_to_int(date.month) >= 1
-  && calendar.month_to_int(date.month) <= 12
-  && date.day >= 1
-  && date.day
-  <= internal_gregorian_days_in_month(
-    date.year,
-    calendar.month_to_int(date.month),
-  )
-}
-
 fn internal_calendar_is_valid_time(time: calendar.TimeOfDay) -> Bool {
   calendar.is_valid_time_of_day(time) && time.nanoseconds == 0
 }
 
 fn internal_calendar_is_valid_datetime(datetime: DateTime) -> Bool {
-  internal_calendar_is_valid_date(datetime.date)
+  calendar.is_valid_date(datetime.date)
   && internal_calendar_is_valid_time(datetime.time)
 }
 
-fn internal_calendar_weekday(datetime: DateTime) -> calendar.DayOfWeek {
-  let date = datetime.date
+fn internal_calendar_weekday(date: calendar.Date) -> calendar.DayOfWeek {
   calendar.day_of_week(
     calendar.Date(..date, year: civil_divmod(date.year, 400).1),
   )
 }
 
-fn internal_calendar_day_of_week_number(datetime: DateTime) -> Int {
-  case internal_calendar_weekday(datetime) {
+fn internal_calendar_day_of_week_number(date: calendar.Date) -> Int {
+  case internal_calendar_weekday(date) {
     calendar.Sunday -> 0
     calendar.Monday -> 1
     calendar.Tuesday -> 2
@@ -2930,7 +2768,7 @@ fn rrule_normalize_default_by_day(
     Some(values) -> Some(values)
     None ->
       case spec.frequency {
-        Weekly -> Some([EveryWeekday(internal_calendar_weekday(anchor))])
+        Weekly -> Some([EveryWeekday(internal_calendar_weekday(anchor.date))])
         Secondly | Minutely | Hourly | Daily | Monthly | Yearly -> None
       }
   }
@@ -3158,7 +2996,7 @@ fn rrule_validator_check_end_condition(
         time_ok
         && date.year >= 0
         && date.year <= 9999
-        && internal_calendar_is_valid_date(date)
+        && calendar.is_valid_date(date)
       {
         True -> Ok(Nil)
         False ->
@@ -3501,55 +3339,27 @@ fn rrule_validator_validate_weekday_ordinals(
   frequency: Frequency,
   by_day: Option(List(WeekdaySpecifier)),
 ) -> Result(Nil, RruleValidationError) {
-  case by_day {
-    None -> Ok(Nil)
-    Some(values) ->
-      case
-        list.any(values, fn(item) {
-          case item {
-            EveryWeekday(_) -> False
-            NthWeekday(_, _) -> True
-          }
-        })
-      {
-        False -> Ok(Nil)
-        True ->
-          case frequency {
-            Monthly -> rrule_validator_validate_ordinal_range(values, 5)
-            Yearly -> rrule_validator_validate_ordinal_range(values, 53)
-            Secondly | Minutely | Hourly | Daily | Weekly ->
-              Error(RruleNumericWeekdayRequiresMonthlyOrYearly(
-                frequency: frequency,
-              ))
-          }
-      }
+  let bound = case frequency {
+    Monthly -> Some(5)
+    Yearly -> Some(53)
+    Secondly | Minutely | Hourly | Daily | Weekly -> None
   }
-}
-
-fn rrule_validator_validate_ordinal_range(
-  values: List(WeekdaySpecifier),
-  bound: Int,
-) -> Result(Nil, RruleValidationError) {
-  case values {
-    [] -> Ok(Nil)
-    [item, ..rest] ->
-      case item {
-        NthWeekday(ordinal, day) ->
-          case rrule_validator_ordinal_within_bound(ordinal, bound) {
-            True -> rrule_validator_validate_ordinal_range(rest, bound)
-            False ->
-              Error(RruleInvalidPartValue(
-                part: ByDayPart,
-                value: int.to_string(ordinal) <> weekday_to_string(day),
-              ))
-          }
-        EveryWeekday(_) -> rrule_validator_validate_ordinal_range(rest, bound)
-      }
-  }
-}
-
-fn rrule_validator_ordinal_within_bound(ordinal: Int, bound: Int) -> Bool {
-  ordinal != 0 && ordinal >= 0 - bound && ordinal <= bound
+  list.try_each(option.unwrap(by_day, []), fn(item) {
+    case item, bound {
+      EveryWeekday(_), _ -> Ok(Nil)
+      NthWeekday(_, _), None ->
+        Error(RruleNumericWeekdayRequiresMonthlyOrYearly(frequency: frequency))
+      NthWeekday(ordinal, day), Some(bound) ->
+        case int.absolute_value(ordinal) <= bound {
+          True -> Ok(Nil)
+          False ->
+            Error(RruleInvalidPartValue(
+              part: ByDayPart,
+              value: int.to_string(ordinal) <> weekday_to_string(day),
+            ))
+        }
+    }
+  })
 }
 
 fn rrule_validator_impossible_month_day(
@@ -3559,25 +3369,10 @@ fn rrule_validator_impossible_month_day(
   case by_month, by_month_day {
     Some(months), Some(days) ->
       !list.any(months, fn(month) {
-        let maximum = internal_gregorian_days_in_month(2024, month)
-        list.any(days, fn(day) {
-          rrule_validator_day_matches_month_day(day, maximum)
-        })
-        || list.any(days, fn(day) {
-          rrule_validator_day_matches_month_day(
-            day,
-            internal_gregorian_days_in_month(2025, month),
-          )
-        })
+        let maximum = internal_gregorian_longest_month(month)
+        list.any(days, fn(day) { int.absolute_value(day) <= maximum })
       })
-    _, _ -> False
-  }
-}
-
-fn rrule_validator_day_matches_month_day(day: Int, maximum: Int) -> Bool {
-  case day > 0 {
-    True -> day <= maximum
-    False -> 0 - day <= maximum
+    None, _ | Some(_), None -> False
   }
 }
 
@@ -3742,133 +3537,54 @@ fn rrule_validator_parse_weekday(
 fn rrule_validator_parse_until(
   value: String,
 ) -> Result(Until, RruleValidationError) {
-  case string.length(value) {
-    8 ->
-      case rrule_validator_parse_date(value) {
-        Ok(date) -> Ok(UntilDate(date))
-        Error(error) -> Error(error)
-      }
-    15 ->
-      case string.slice(from: value, at_index: 8, length: 1) == "T" {
-        True -> rrule_validator_classify_unzed_local_form(value)
-        False -> Error(RruleUntilMalformedDateTime(value: value))
-      }
-    16 ->
-      case string.slice(from: value, at_index: 8, length: 1) == "T" {
-        False -> Error(RruleUntilMalformedDateTime(value: value))
-        True ->
-          case string.slice(from: value, at_index: 15, length: 1) == "Z" {
-            False -> Error(RruleUntilMissingZ(value: value))
-            True ->
-              case rrule_validator_parse_datetime(value) {
-                Ok(datetime) -> Ok(UntilDateTime(datetime))
-                Error(error) -> Error(error)
-              }
-          }
-      }
-    _ -> Error(RruleUntilMalformedDateTime(value: value))
-  }
-}
-
-fn rrule_validator_classify_unzed_local_form(
-  value: String,
-) -> Result(Until, RruleValidationError) {
-  case rrule_validator_parse_local_datetime_components(value) {
-    Ok(_) -> Error(RruleUntilMissingZ(value: value))
-    Error(_) -> Error(RruleUntilMalformedDateTime(value: value))
-  }
-}
-
-fn rrule_validator_parse_local_datetime_components(
-  value: String,
-) -> Result(Nil, Nil) {
-  {
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 0, 4) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 4, 2) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 6, 2) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 9, 2) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 11, 2) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 13, 2) |> result.replace_error(Nil),
-    )
-    Ok(Nil)
-  }
-}
-
-fn rrule_validator_parse_date(
-  value: String,
-) -> Result(calendar.Date, RruleValidationError) {
-  use year <- result.try(
-    rrule_validator_parse_fixed_int(value, 0, 4)
-    |> result.replace_error(RruleUntilMalformedDateTime(value)),
-  )
-  use month <- result.try(
-    rrule_validator_parse_fixed_int(value, 4, 2)
-    |> result.replace_error(RruleUntilMalformedDateTime(value)),
-  )
-  use day <- result.try(
-    rrule_validator_parse_fixed_int(value, 6, 2)
-    |> result.replace_error(RruleUntilMalformedDateTime(value)),
-  )
-  use month <- result.try(
-    calendar.month_from_int(month)
-    |> result.replace_error(RruleUntilMalformedDateTime(value)),
-  )
-  let date = calendar.Date(year, month, day)
-  case internal_calendar_is_valid_date(date) {
-    True -> Ok(date)
-    False -> Error(RruleUntilMalformedDateTime(value))
-  }
-}
-
-fn rrule_validator_parse_datetime(
-  value: String,
-) -> Result(DateTime, RruleValidationError) {
-  {
-    use date <- result.try(rrule_validator_parse_date_in_datetime(value))
-    use hour <- result.try(
-      rrule_validator_parse_fixed_int(value, 9, 2)
-      |> result.replace_error(RruleUntilMalformedDateTime(value: value)),
-    )
-    use minute <- result.try(
-      rrule_validator_parse_fixed_int(value, 11, 2)
-      |> result.replace_error(RruleUntilMalformedDateTime(value: value)),
-    )
-    use second <- result.try(
-      rrule_validator_parse_fixed_int(value, 13, 2)
-      |> result.replace_error(RruleUntilMalformedDateTime(value: value)),
-    )
-
-    let datetime =
-      DateTime(
-        date: date,
-        time: civil_time(hour: hour, minute: minute, second: second),
-      )
-    case internal_calendar_is_valid_datetime(datetime) {
-      True -> Ok(datetime)
-      False -> Error(RruleUntilMalformedDateTime(value: value))
-    }
-  }
-}
-
-fn rrule_validator_parse_date_in_datetime(
-  value: String,
-) -> Result(calendar.Date, RruleValidationError) {
+  let malformed = RruleUntilMalformedDateTime(value: value)
   case
-    rrule_validator_parse_date(string.slice(from: value, at_index: 0, length: 8))
+    string.length(value),
+    string.slice(from: value, at_index: 8, length: 1),
+    string.slice(from: value, at_index: 15, length: 1)
   {
-    Ok(date) -> Ok(date)
-    Error(_) -> Error(RruleUntilMalformedDateTime(value: value))
+    8, _, _ ->
+      rrule_validator_parse_date(value)
+      |> result.map(UntilDate)
+      |> result.replace_error(malformed)
+    15, "T", _ ->
+      case
+        rrule_validator_parse_fixed_int(value, 0, 8),
+        rrule_validator_parse_fixed_int(value, 9, 6)
+      {
+        Ok(_), Ok(_) -> Error(RruleUntilMissingZ(value: value))
+        _, _ -> Error(malformed)
+      }
+    16, "T", "Z" ->
+      rrule_validator_parse_datetime(value)
+      |> result.map(UntilDateTime)
+      |> result.replace_error(malformed)
+    16, "T", _ -> Error(RruleUntilMissingZ(value: value))
+    _, _, _ -> Error(malformed)
+  }
+}
+
+fn rrule_validator_parse_date(value: String) -> Result(calendar.Date, Nil) {
+  use year <- result.try(rrule_validator_parse_fixed_int(value, 0, 4))
+  use month <- result.try(rrule_validator_parse_fixed_int(value, 4, 2))
+  use day <- result.try(rrule_validator_parse_fixed_int(value, 6, 2))
+  use month <- result.try(calendar.month_from_int(month))
+  let date = calendar.Date(year, month, day)
+  case calendar.is_valid_date(date) {
+    True -> Ok(date)
+    False -> Error(Nil)
+  }
+}
+
+fn rrule_validator_parse_datetime(value: String) -> Result(DateTime, Nil) {
+  use date <- result.try(rrule_validator_parse_date(value))
+  use hour <- result.try(rrule_validator_parse_fixed_int(value, 9, 2))
+  use minute <- result.try(rrule_validator_parse_fixed_int(value, 11, 2))
+  use second <- result.try(rrule_validator_parse_fixed_int(value, 13, 2))
+  let time = civil_time(hour: hour, minute: minute, second: second)
+  case internal_calendar_is_valid_time(time) {
+    True -> Ok(DateTime(date:, time:))
+    False -> Error(Nil)
   }
 }
 
@@ -4049,25 +3765,13 @@ fn rrule_evaluator_day_matches(
   plan: RecurrencePlan,
   date: calendar.Date,
 ) -> Bool {
-  let datetime =
-    DateTime(date:, time: civil_time(hour: 0, minute: 0, second: 0))
-  let month_match = case plan.by_month {
+  let month_matches = case plan.by_month {
     None -> True
-    Some(values) ->
-      list.any(values, fn(item) { item == calendar.month_to_int(date.month) })
+    Some(values) -> list.contains(values, calendar.month_to_int(date.month))
   }
-  let month_day_match =
-    rrule_evaluator_month_day_matches(plan.by_month_day, date)
-  let weekday_match =
-    rrule_evaluator_weekday_matches(plan, plan.by_day, datetime)
-
-  month_match
-  && case plan.by_month_day, plan.by_day {
-    Some(_), Some(_) -> month_day_match && weekday_match
-    Some(_), None -> month_day_match
-    None, Some(_) -> weekday_match
-    None, None -> True
-  }
+  month_matches
+  && rrule_evaluator_month_day_matches(plan.by_month_day, date)
+  && rrule_evaluator_weekday_matches(plan, date)
 }
 
 fn rrule_evaluator_base_match(plan: RecurrencePlan, at: DateTime) -> Bool {
@@ -4125,15 +3829,14 @@ fn rrule_evaluator_month_day_matches(
 
 fn rrule_evaluator_weekday_matches(
   plan: RecurrencePlan,
-  values: Option(List(WeekdaySpecifier)),
-  at: DateTime,
+  date: calendar.Date,
 ) -> Bool {
-  case values {
+  case plan.by_day {
     None -> True
     Some(items) -> {
-      let actual = internal_calendar_weekday(at)
+      let actual = internal_calendar_weekday(date)
       list.any(items, fn(item) {
-        rrule_evaluator_weekday_specifier_matches(plan, item, actual, at.date)
+        rrule_evaluator_weekday_specifier_matches(plan, item, actual, date)
       })
     }
   }
@@ -4149,56 +3852,23 @@ fn rrule_evaluator_weekday_specifier_matches(
     EveryWeekday(expected) -> expected == actual
     NthWeekday(ordinal, expected) ->
       expected == actual
-      && rrule_evaluator_nth_weekday_matches(plan, ordinal, expected, date)
+      && rrule_evaluator_nth_weekday_matches(plan, ordinal, date)
   }
 }
 
+// Check how many times the date's weekday has occurred in its month or year,
+// counting from the start, or from the end for a negative ordinal.
 fn rrule_evaluator_nth_weekday_matches(
   plan: RecurrencePlan,
   ordinal: Int,
-  weekday: calendar.DayOfWeek,
   date: calendar.Date,
 ) -> Bool {
-  let occurrences = case rrule_evaluator_nth_scope(plan) {
-    YearScope -> rrule_evaluator_weekday_occurrences_in_year(weekday, date.year)
-    MonthScope ->
-      rrule_evaluator_weekday_occurrences_in_month(
-        weekday,
-        date.year,
-        date.month,
-      )
-  }
-
-  case ordinal > 0 {
-    True ->
-      case list.drop(occurrences, ordinal - 1) {
-        [match, ..] ->
-          match.month == calendar.month_to_int(date.month)
-          && match.day == date.day
-        [] -> False
-      }
-    False ->
-      case list.drop(list.reverse(occurrences), { 0 - ordinal } - 1) {
-        [match, ..] ->
-          match.month == calendar.month_to_int(date.month)
-          && match.day == date.day
-        [] -> False
-      }
-  }
-}
-
-type WeekdayScope {
-  MonthScope
-  YearScope
-}
-
-type WeekdayOccurrence {
-  WeekdayOccurrence(month: Int, day: Int)
-}
-
-fn rrule_evaluator_nth_scope(plan: RecurrencePlan) -> WeekdayScope {
-  case plan.frequency, plan.by_month {
-    Yearly, None -> YearScope
+  let month = calendar.month_to_int(date.month)
+  let #(days_before, days_in_scope) = case plan.frequency, plan.by_month {
+    Yearly, None -> #(
+      internal_calendar_days_before_month(date.year, month) + date.day - 1,
+      internal_calendar_days_before_month(date.year, 13),
+    )
     Yearly, Some(_)
     | Monthly, _
     | Weekly, _
@@ -4206,84 +3876,12 @@ fn rrule_evaluator_nth_scope(plan: RecurrencePlan) -> WeekdayScope {
     | Hourly, _
     | Minutely, _
     | Secondly, _
-    -> MonthScope
+    -> #(date.day - 1, internal_gregorian_days_in_month(date.year, month))
   }
-}
-
-fn rrule_evaluator_weekday_occurrences_in_month(
-  weekday: calendar.DayOfWeek,
-  year: Int,
-  month: calendar.Month,
-) -> List(WeekdayOccurrence) {
-  rrule_evaluator_weekday_occurrences_in_month_loop(weekday, year, month, 1, [])
-}
-
-fn rrule_evaluator_weekday_occurrences_in_month_loop(
-  weekday: calendar.DayOfWeek,
-  year: Int,
-  month: calendar.Month,
-  day: Int,
-  acc: List(WeekdayOccurrence),
-) -> List(WeekdayOccurrence) {
-  let maximum =
-    internal_gregorian_days_in_month(year, calendar.month_to_int(month))
-
-  case day > maximum {
-    True -> list.reverse(acc)
-    False -> {
-      let datetime =
-        DateTime(
-          date: calendar.Date(year, month, day),
-          time: civil_time(hour: 0, minute: 0, second: 0),
-        )
-      case internal_calendar_weekday(datetime) == weekday {
-        True ->
-          rrule_evaluator_weekday_occurrences_in_month_loop(
-            weekday,
-            year,
-            month,
-            day + 1,
-            [
-              WeekdayOccurrence(month: calendar.month_to_int(month), day: day),
-              ..acc
-            ],
-          )
-        False ->
-          rrule_evaluator_weekday_occurrences_in_month_loop(
-            weekday,
-            year,
-            month,
-            day + 1,
-            acc,
-          )
-      }
-    }
+  case ordinal > 0 {
+    True -> days_before / 7 + 1 == ordinal
+    False -> { days_in_scope - 1 - days_before } / 7 + 1 == 0 - ordinal
   }
-}
-
-fn rrule_evaluator_weekday_occurrences_in_year(
-  weekday: calendar.DayOfWeek,
-  year: Int,
-) -> List(WeekdayOccurrence) {
-  [
-    calendar.January,
-    calendar.February,
-    calendar.March,
-    calendar.April,
-    calendar.May,
-    calendar.June,
-    calendar.July,
-    calendar.August,
-    calendar.September,
-    calendar.October,
-    calendar.November,
-    calendar.December,
-  ]
-  |> list.flat_map(rrule_evaluator_weekday_occurrences_in_month(
-    weekday,
-    year,
-    _,
-  ))
 }
 
 fn rrule_evaluator_weekday_offset(day: calendar.DayOfWeek) -> Int {
@@ -5637,65 +5235,37 @@ fn ical_validator_parse_datetime(
     True -> string.drop_end(raw, 1)
     False -> raw
   }
-  case string.split_once(stripped, "T") {
-    Ok(#(date_part, time_part)) ->
-      ical_validator_parse_dt_components(name, raw, date_part, time_part)
-    Error(Nil) ->
-      case string.length(stripped) == 8 {
-        True ->
-          ical_validator_parse_dt_components(name, raw, stripped, "000000")
-        False -> Error(IcalInvalidDateTime(name: name, raw: raw))
-      }
-  }
+  let #(date, time) =
+    string.split_once(stripped, "T")
+    |> result.unwrap(#(stripped, "000000"))
+  ical_validator_parse_dt_components(date, time)
+  |> result.replace_error(IcalInvalidDateTime(name: name, raw: raw))
 }
 
 fn ical_validator_parse_dt_components(
-  name: String,
-  raw: String,
-  date_part: String,
-  time_part: String,
-) -> Result(DateTime, IcalError) {
-  case string.length(date_part) == 8 && string.length(time_part) == 6 {
-    False -> Error(IcalInvalidDateTime(name: name, raw: raw))
-    True ->
-      case ical_validator_slice_date_time(date_part, time_part) {
-        Error(_) -> Error(IcalInvalidDateTime(name: name, raw: raw))
-        Ok(#(y, mo, d, h, mi, s)) ->
-          case
-            schedule_ast_try_datetime(
-              year: y,
-              month: mo,
-              day: d,
-              hour: h,
-              minute: mi,
-              second: s,
-            )
-          {
-            Ok(dt) -> Ok(dt)
-            Error(_) -> Error(IcalInvalidDateTime(name: name, raw: raw))
-          }
+  date_text: String,
+  time_text: String,
+) -> Result(DateTime, Nil) {
+  case string.length(date_text) == 8 && string.length(time_text) == 6 {
+    False -> Error(Nil)
+    True -> {
+      use year <- result.try(int.parse(string.slice(date_text, 0, 4)))
+      use month <- result.try(int.parse(string.slice(date_text, 4, 2)))
+      use day <- result.try(int.parse(string.slice(date_text, 6, 2)))
+      use hour <- result.try(int.parse(string.slice(time_text, 0, 2)))
+      use minute <- result.try(int.parse(string.slice(time_text, 2, 2)))
+      use second <- result.try(int.parse(string.slice(time_text, 4, 2)))
+      use month <- result.try(calendar.month_from_int(month))
+      let datetime =
+        DateTime(
+          calendar.Date(year, month, day),
+          civil_time(hour: hour, minute: minute, second: second),
+        )
+      case internal_calendar_is_valid_datetime(datetime) {
+        True -> Ok(datetime)
+        False -> Error(Nil)
       }
-  }
-}
-
-fn ical_validator_slice_date_time(
-  date_part: String,
-  time_part: String,
-) -> Result(#(Int, Int, Int, Int, Int, Int), Nil) {
-  let year = string.slice(date_part, 0, 4)
-  let month = string.slice(date_part, 4, 2)
-  let day = string.slice(date_part, 6, 2)
-  let hour = string.slice(time_part, 0, 2)
-  let minute = string.slice(time_part, 2, 2)
-  let second = string.slice(time_part, 4, 2)
-  {
-    use y <- result.try(int.parse(year) |> result.replace_error(Nil))
-    use mo <- result.try(int.parse(month) |> result.replace_error(Nil))
-    use d <- result.try(int.parse(day) |> result.replace_error(Nil))
-    use h <- result.try(int.parse(hour) |> result.replace_error(Nil))
-    use mi <- result.try(int.parse(minute) |> result.replace_error(Nil))
-    use s <- result.try(int.parse(second) |> result.replace_error(Nil))
-    Ok(#(y, mo, d, h, mi, s))
+    }
   }
 }
 
@@ -8578,7 +8148,25 @@ pub fn diff_snapshots(
   current: Snapshot,
   observing observing: Set(Op),
 ) -> List(WatchEvent) {
-  filesystem_diff_diff(prev: previous, curr: current, watch: observing)
+  // Observing without Rename gets the Remove and Create pair, so a move is
+  // still visible to a Create or Remove subscriber.
+  let renames = case set.contains(observing, Rename) {
+    True -> filesystem_diff_detect_renames(previous, current)
+    False -> dict.new()
+  }
+  let suppressed_old_paths =
+    filesystem_diff_renames_suppressed_paths(renames, current)
+
+  filesystem_diff_path_union(previous, current)
+  |> list.filter(fn(key) { !set.contains(suppressed_old_paths, key) })
+  |> list.filter_map(filesystem_diff_build_event_for(
+    _,
+    previous,
+    current,
+    renames,
+    observing,
+  ))
+  |> list.sort(fn(a, b) { string.compare(a.path.value, b.path.value) })
 }
 
 /// Return whether the event occurred strictly after the supplied civil time.
@@ -8666,7 +8254,7 @@ fn civil_year_in_era(day: Int, low: Int, high: Int) -> Int {
 }
 
 fn civil_month_and_day(year: Int, ordinal: Int) -> #(calendar.Month, Int) {
-  let leap_day = case internal_gregorian_is_leap_year(year) {
+  let leap_day = case calendar.is_leap_year(year) {
     True -> 1
     False -> 0
   }
@@ -9365,7 +8953,7 @@ fn cron_day_matches(plan: CronPlan, candidate: DateTime) -> Bool {
     cron_evaluator_int_set_contains(plan.day_of_month, candidate.date.day),
     cron_evaluator_int_set_contains(
       plan.day_of_week,
-      internal_calendar_day_of_week_number(candidate),
+      internal_calendar_day_of_week_number(candidate.date),
     ),
   )
 }
