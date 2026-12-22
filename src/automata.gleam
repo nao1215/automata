@@ -6646,11 +6646,9 @@ type SearchBudget {
 }
 
 type PeriodScan {
-  PeriodScan(
-    found: Option(CivilPosition),
-    whole_empty: Bool,
-    budget: SearchBudget,
-  )
+  PeriodFound(CivilPosition, SearchBudget)
+  // `whole_empty` is False when the period has candidates before the boundary.
+  PeriodEmpty(whole_empty: Bool, budget: SearchBudget)
 }
 
 fn search_spend(budget: SearchBudget) -> Result(SearchBudget, ScheduleError) {
@@ -7328,7 +7326,7 @@ fn recurrence_inspect_day(
   budget: SearchBudget,
 ) -> Result(ScanProgress, ScheduleError) {
   case civil_position_compare(day, end) {
-    Eq | Gt -> Ok(ScanFinished(PeriodScan(None, !has_candidate, budget)))
+    Eq | Gt -> Ok(ScanFinished(PeriodEmpty(!has_candidate, budget)))
     Lt -> {
       use budget <- result.try(search_spend(budget))
       let low = case day.era == start.era && day.day == start.day {
@@ -7577,20 +7575,20 @@ fn recurrence_after_scan(
   ends_at_until: Bool,
   scan: PeriodScan,
 ) -> Result(SearchProgress, ScheduleError) {
-  case scan.found {
-    Some(found) -> {
+  case scan {
+    PeriodFound(found, budget) -> {
       use value <- result.try(civil_datetime(found))
-      Ok(SearchFinished(Some(value), scan.budget))
+      Ok(SearchFinished(Some(value), budget))
     }
-    None -> {
-      let empty_periods = case scan.whole_empty {
+    PeriodEmpty(whole_empty:, budget:) -> {
+      let empty_periods = case whole_empty {
         True -> empty_periods + 1
         False -> 0
       }
       case ends_at_until || empty_periods >= cycle {
-        True -> Ok(SearchFinished(None, scan.budget))
+        True -> Ok(SearchFinished(None, budget))
         False -> {
-          use budget <- result.try(search_spend(scan.budget))
+          use budget <- result.try(search_spend(budget))
           let #(next, periods) = recurrence_next_period(plan, start)
           Ok(SearchContinue(next, empty_periods + periods - 1, budget))
         }
@@ -7657,7 +7655,7 @@ fn recurrence_compare_time(
     Eq, False | Gt, False -> target
   }
   case civil_position_compare(first, target) {
-    Eq | Gt -> Ok(ScanFinished(PeriodScan(Some(first), False, budget)))
+    Eq | Gt -> Ok(ScanFinished(PeriodFound(first, budget)))
     Lt -> {
       let next_day = civil_add_days_to_position(day, 1)
       let eligible = case civil_position_compare(target, next_day) {
@@ -7669,7 +7667,7 @@ fn recurrence_compare_time(
         Some(second) -> {
           use budget <- result.map(search_spend(budget))
           let found = CivilPosition(..day, second:)
-          ScanFinished(PeriodScan(Some(found), False, budget))
+          ScanFinished(PeriodFound(found, budget))
         }
         None -> Ok(ScanContinue(next_day, True, budget))
       }
