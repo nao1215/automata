@@ -1007,7 +1007,10 @@ pub opaque type NormalizedPath {
 pub fn path_normalize(
   path path: String,
 ) -> Result(NormalizedPath, FilesystemError) {
-  let unified = string.replace(path, "\\", "/")
+  let unified = case text_contains(path, "\\") {
+    True -> text_replace(path, each: "\\", with: "/")
+    False -> path
+  }
   let is_unc =
     string.starts_with(unified, "//") && !string.starts_with(unified, "///")
   case path == "", string.contains(path, "\u{0000}"), is_unc {
@@ -1016,7 +1019,7 @@ pub fn path_normalize(
     False, False, True -> Error(UncPathNotSupported(path: path))
     False, False, False -> {
       let segments =
-        string.split(unified, "/") |> list.filter(fn(s) { s != "" })
+        text_split(unified, on: "/") |> list.filter(fn(s) { s != "" })
       case filesystem_path_validate_segments(path, segments) {
         Ok(Nil) -> Ok(filesystem_path_build(unified, segments))
         Error(error) -> Error(error)
@@ -1622,12 +1625,97 @@ fn cron_validator_parse_items(
   }
 }
 
+// The separators in cron, RRULE, iCalendar, and path text are ASCII
+// characters. On Erlang the functions in gleam/string compare whole graphemes,
+// so they miss a separator that has a combining character next to it. The
+// `text_*` functions compare code points on both targets.
+
+@target(erlang)
+type BinarySplitOption {
+  Global
+}
+
+@target(erlang)
+@external(erlang, "binary", "split")
+fn binary_split(
+  text: String,
+  separator: String,
+  options: List(BinarySplitOption),
+) -> List(String)
+
+// On Erlang a part of a split string keeps the whole string in memory. A copy
+// does not.
+@external(erlang, "binary", "copy")
+fn text_copy(text: String) -> String {
+  text
+}
+
+@target(erlang)
+fn text_split(text: String, on separator: String) -> List(String) {
+  binary_split(text, separator, [Global])
+}
+
+@target(javascript)
+fn text_split(text: String, on separator: String) -> List(String) {
+  string.split(text, on: separator)
+}
+
+@target(erlang)
+fn text_split_once(
+  text: String,
+  on separator: String,
+) -> Result(#(String, String), Nil) {
+  case binary_split(text, separator, []) {
+    [before, after] -> Ok(#(before, after))
+    _ -> Error(Nil)
+  }
+}
+
+@target(javascript)
+fn text_split_once(
+  text: String,
+  on separator: String,
+) -> Result(#(String, String), Nil) {
+  string.split_once(text, on: separator)
+}
+
+@target(erlang)
+fn text_contains(text: String, separator: String) -> Bool {
+  case binary_split(text, separator, []) {
+    [_] -> False
+    _ -> True
+  }
+}
+
+@target(javascript)
+fn text_contains(text: String, separator: String) -> Bool {
+  string.contains(text, contain: separator)
+}
+
+@target(erlang)
+fn text_replace(
+  text: String,
+  each separator: String,
+  with substitute: String,
+) -> String {
+  text_split(text, on: separator) |> string.join(with: substitute)
+}
+
+@target(javascript)
+fn text_replace(
+  text: String,
+  each separator: String,
+  with substitute: String,
+) -> String {
+  string.replace(text, each: separator, with: substitute)
+}
+
 // Split the text, rejecting empty parts.
 fn split_nonempty(
   text: String,
   on separator: String,
 ) -> Result(List(String), Nil) {
-  let parts = string.split(text, on: separator)
+  let parts = text_split(text, on: separator)
   case list.any(parts, string.is_empty) {
     True -> Error(Nil)
     False -> Ok(parts)
@@ -1638,9 +1726,9 @@ fn cron_validator_parse_item(
   rule: CronFieldRule,
   part: String,
 ) -> Result(CronItem, CronValidationError) {
-  case string.contains(part, contain: "/") {
+  case text_contains(part, "/") {
     False ->
-      case string.contains(part, contain: "-") {
+      case text_contains(part, "-") {
         False ->
           case cron_validator_parse_value(rule, part) {
             Ok(value) -> Ok(CronExact(value))
@@ -1652,7 +1740,7 @@ fn cron_validator_parse_item(
         }
       }
     True ->
-      case string.split(part, on: "/") {
+      case text_split(part, on: "/") {
         [base, step_text] if base != "" && step_text != "" ->
           case parse_digits(step_text) {
             Error(Nil) -> Error(CronInvalidStep(rule.field, part))
@@ -1671,7 +1759,7 @@ fn cron_validator_parse_step_base(
   rule: CronFieldRule,
   text: String,
 ) -> Result(CronStepBase, CronValidationError) {
-  case text == "*", string.contains(text, contain: "-") {
+  case text == "*", text_contains(text, "-") {
     True, _ -> Ok(CronStepAny)
     False, False ->
       cron_validator_parse_value(rule, text) |> result.map(CronStepExact)
@@ -1687,7 +1775,7 @@ fn cron_validator_parse_range(
   rule: CronFieldRule,
   text: String,
 ) -> Result(#(Int, Int), CronValidationError) {
-  case string.split(text, on: "-") {
+  case text_split(text, on: "-") {
     [start_text, end_text] if start_text != "" && end_text != "" -> {
       use start <- result.try(cron_validator_parse_value(rule, start_text))
       use end <- result.try(cron_validator_parse_value(rule, end_text))
@@ -1727,11 +1815,11 @@ fn cron_validator_value_error(
 }
 
 fn cron_validator_has_reserved_quartz_syntax(value: String) -> Bool {
-  string.contains(value, contain: "?")
-  || string.contains(value, contain: "L")
-  || string.contains(value, contain: "W")
-  || string.contains(value, contain: "#")
-  || string.contains(value, contain: "H")
+  text_contains(value, "?")
+  || text_contains(value, "L")
+  || text_contains(value, "W")
+  || text_contains(value, "#")
+  || text_contains(value, "H")
 }
 
 fn cron_validator_ensure_range(
@@ -1817,6 +1905,10 @@ fn cron_validator_item_values(item: CronItem, min: Int, max: Int) -> List(Int) {
     CronStep(base, step) ->
       case base {
         CronStepAny -> cron_validator_stepped_values(min, max, step)
+        // Only 7 in day of week lies past the end of its field. It is Sunday,
+        // the first day.
+        CronStepExact(start) if start > max ->
+          cron_validator_stepped_values(min, max, step)
         CronStepExact(start) -> cron_validator_stepped_values(start, max, step)
         CronStepRange(start, end) ->
           cron_validator_stepped_values(start, end, step)
@@ -1914,42 +2006,14 @@ fn cron_parser_parse_nickname(
   }
 }
 
+// Fields are separated by any run of spaces, tabs, and line endings.
 fn cron_parser_split_whitespace(input: String) -> List(String) {
   input
-  |> string.to_graphemes
-  |> list.fold(#([], ""), fn(acc, grapheme) {
-    let #(parts, current) = acc
-    case cron_parser_is_whitespace(grapheme) {
-      True ->
-        case current == "" {
-          True -> #(parts, "")
-          False -> #([current, ..parts], "")
-        }
-      False -> #(parts, current <> grapheme)
-    }
-  })
-  |> cron_parser_flush_split_parts
-}
-
-fn cron_parser_flush_split_parts(
-  parts: #(List(String), String),
-) -> List(String) {
-  let #(collected, current) = parts
-
-  case current == "" {
-    True -> list.reverse(collected)
-    False -> list.reverse([current, ..collected])
-  }
-}
-
-fn cron_parser_is_whitespace(grapheme: String) -> Bool {
-  case grapheme {
-    " " -> True
-    "\t" -> True
-    "\n" -> True
-    "\r" -> True
-    _ -> False
-  }
+  |> text_replace("\t", " ")
+  |> text_replace("\n", " ")
+  |> text_replace("\r", " ")
+  |> text_split(on: " ")
+  |> list.filter(fn(field) { field != "" })
 }
 
 fn cron_evaluator_matches(plan plan: CronPlan, at at: DateTime) -> Bool {
@@ -2053,13 +2117,24 @@ fn internal_gregorian_longest_month(month: Int) -> Int {
 }
 
 fn internal_digits_pad2(value: Int) -> String {
-  string.pad_start(int.to_string(value), to: 2, with: "0")
+  case value >= 0 && value < 10 {
+    True -> "0" <> int.to_string(value)
+    False -> int.to_string(value)
+  }
 }
 
 fn internal_digits_pad4(value: Int) -> String {
   case value < 0 {
     True -> "-" <> internal_digits_pad4(0 - value)
-    False -> string.pad_start(int.to_string(value), to: 4, with: "0")
+    False if value < 1000 -> "0" <> internal_digits_pad3(value)
+    False -> int.to_string(value)
+  }
+}
+
+fn internal_digits_pad3(value: Int) -> String {
+  case value < 100 {
+    True -> "0" <> internal_digits_pad2(value)
+    False -> int.to_string(value)
   }
 }
 
@@ -3001,14 +3076,9 @@ fn rrule_validator_parse_fixed_int(
 // Parse one or more ASCII digits. int.parse alone also accepts a sign, which
 // cron fields, RRULE counts, and date-time digits do not allow.
 fn parse_digits(text: String) -> Result(Int, Nil) {
-  case
-    text != ""
-    && list.all(string.to_graphemes(text), fn(digit) {
-      string.contains("0123456789", digit)
-    })
-  {
-    True -> int.parse(text)
-    False -> Error(Nil)
+  case text {
+    "+" <> _ | "-" <> _ -> Error(Nil)
+    _ -> int.parse(text)
   }
 }
 
@@ -3089,16 +3159,20 @@ pub fn rrule_parse_raw(
 }
 
 fn rrule_parser_strip_prefix(input: String) -> String {
-  case string.starts_with(string.uppercase(input), "RRULE:") {
-    True -> string.drop_start(input, up_to: 6)
-    False -> input
+  case text_split_once(input, on: ":") {
+    Ok(#(name, value)) ->
+      case string.uppercase(name) == "RRULE" {
+        True -> value
+        False -> input
+      }
+    Error(Nil) -> input
   }
 }
 
 fn rrule_parser_parse_part(
   part: String,
 ) -> Result(RawRulePart, RruleParseError) {
-  case string.split_once(part, on: "=") {
+  case text_split_once(part, on: "=") {
     Error(Nil) -> Error(RruleParseInvalidPartSyntax(value: part))
     Ok(#(name, value)) ->
       case string.trim(name), string.trim(value) {
@@ -3802,9 +3876,9 @@ fn ical_validator_value_form(
       string.starts_with(name, "X-") || name == "PRODID" || name == "TZNAME"
     }
       && {
-      string.contains(raw, "\\")
-      || string.contains(raw, ",")
-      || string.contains(raw, ";")
+      text_contains(raw, "\\")
+      || text_contains(raw, ",")
+      || text_contains(raw, ";")
     },
   )
 }
@@ -3909,49 +3983,66 @@ fn ical_validator_categories_of(
 fn ical_validator_split_text_list(
   raw: String,
 ) -> Result(List(String), IcalError) {
-  ical_validator_split_text_values(string.to_graphemes(raw), [], [])
+  text_split(raw, on: ",")
+  |> ical_validator_split_text_values("", [])
   |> list.try_map(ical_validator_unescape_text)
 }
 
+// Join the pieces of a list again where the comma between them was escaped.
 fn ical_validator_split_text_values(
-  rest: List(String),
-  current: List(String),
+  pieces: List(String),
+  current: String,
   acc: List(String),
 ) -> List(String) {
-  case rest {
-    [] -> list.reverse([string.concat(list.reverse(current)), ..acc])
-    ["\\", escaped, ..tail] ->
-      ical_validator_split_text_values(tail, [escaped, "\\", ..current], acc)
-    [",", ..tail] ->
-      ical_validator_split_text_values(tail, [], [
-        string.concat(list.reverse(current)),
-        ..acc
-      ])
-    [char, ..tail] ->
-      ical_validator_split_text_values(tail, [char, ..current], acc)
+  case pieces {
+    [] -> list.reverse(acc)
+    [last] -> list.reverse([current <> last, ..acc])
+    [piece, ..rest] ->
+      case
+        string.ends_with(piece, "\\")
+        && ical_validator_ends_in_escape(text_split(piece, on: "\\"))
+      {
+        True ->
+          ical_validator_split_text_values(rest, current <> piece <> ",", acc)
+        False ->
+          ical_validator_split_text_values(rest, "", [current <> piece, ..acc])
+      }
+  }
+}
+
+// Whether text split at its backslashes ends in one that escapes the next
+// character. An empty part after a backslash means that a second one follows.
+fn ical_validator_ends_in_escape(parts: List(String)) -> Bool {
+  case parts {
+    [_, ""] -> True
+    [_, "", ..rest] | [_, ..rest] -> ical_validator_ends_in_escape(rest)
+    [] -> False
   }
 }
 
 fn ical_validator_unescape_text(raw: String) -> Result(String, IcalError) {
-  ical_validator_do_unescape(string.to_graphemes(raw), raw, [])
+  case text_split(raw, on: "\\") {
+    [_] | [] -> Ok(raw)
+    [first, ..rest] -> ical_validator_do_unescape(rest, raw, [first])
+  }
 }
 
+// Every part follows a backslash, so it starts with the escaped character. An
+// empty part means that the character is the next backslash.
 fn ical_validator_do_unescape(
-  graphemes: List(String),
+  parts: List(String),
   original: String,
   acc: List(String),
 ) -> Result(String, IcalError) {
-  case graphemes {
+  case parts {
     [] -> Ok(string.concat(list.reverse(acc)))
-    ["\\", "\\" as escaped, ..rest]
-    | ["\\", "," as escaped, ..rest]
-    | ["\\", ";" as escaped, ..rest] ->
-      ical_validator_do_unescape(rest, original, [escaped, ..acc])
-    ["\\", "n", ..rest] | ["\\", "N", ..rest] ->
-      ical_validator_do_unescape(rest, original, ["\n", ..acc])
-    ["\\", ..] -> Error(IcalInvalidEscape(raw: original))
-    [first, ..rest] ->
-      ical_validator_do_unescape(rest, original, [first, ..acc])
+    ["", literal, ..rest] ->
+      ical_validator_do_unescape(rest, original, [literal, "\\", ..acc])
+    ["n" <> literal, ..rest] | ["N" <> literal, ..rest] ->
+      ical_validator_do_unescape(rest, original, [literal, "\n", ..acc])
+    ["," as escaped <> literal, ..rest] | [";" as escaped <> literal, ..rest] ->
+      ical_validator_do_unescape(rest, original, [literal, escaped, ..acc])
+    _ -> Error(IcalInvalidEscape(raw: original))
   }
 }
 
@@ -3959,41 +4050,56 @@ fn ical_validator_parse_datetime(
   name: String,
   raw: String,
 ) -> Result(DateTime, IcalError) {
-  let stripped = case string.ends_with(raw, "Z") {
-    True -> string.drop_end(raw, 1)
-    False -> raw
+  let local = case text_split(raw, on: "Z") {
+    [local] | [local, ""] -> Ok(local)
+    _ -> Error(Nil)
   }
-  let #(date, time) =
-    string.split_once(stripped, "T")
-    |> result.unwrap(#(stripped, "000000"))
-  ical_validator_parse_dt_components(date, time)
-  |> result.replace_error(IcalInvalidDateTime(name: name, raw: raw))
+  let parsed = {
+    use local <- result.try(local)
+    case text_split(local, on: "T") {
+      [date] -> ical_validator_parse_dt_components(date, "000000")
+      [date, time] -> ical_validator_parse_dt_components(date, time)
+      _ -> Error(Nil)
+    }
+  }
+  result.replace_error(parsed, IcalInvalidDateTime(name: name, raw: raw))
 }
 
 fn ical_validator_parse_dt_components(
   date_text: String,
   time_text: String,
 ) -> Result(DateTime, Nil) {
-  case string.length(date_text) == 8 && string.length(time_text) == 6 {
+  // RFC 5545 allows digits only. The year may also be a sign and three digits,
+  // which is how the encoder writes the years before 0.
+  use date <- result.try(case date_text {
+    "-" <> digits | "+" <> digits -> ical_validator_fixed_digits(digits, 7)
+    _ -> ical_validator_fixed_digits(date_text, 8)
+  })
+  use time <- result.try(ical_validator_fixed_digits(time_text, 6))
+  use month <- result.try(calendar.month_from_int(date / 100 % 100))
+  let year = case date_text {
+    "-" <> _ -> 0 - date / 10_000
+    _ -> date / 10_000
+  }
+  let datetime =
+    DateTime(
+      calendar.Date(year, month, date % 100),
+      civil_time(
+        hour: time / 10_000,
+        minute: time / 100 % 100,
+        second: time % 100,
+      ),
+    )
+  case internal_calendar_is_valid_datetime(datetime) {
+    True -> Ok(datetime)
     False -> Error(Nil)
-    True -> {
-      use year <- result.try(int.parse(string.slice(date_text, 0, 4)))
-      use month <- result.try(int.parse(string.slice(date_text, 4, 2)))
-      use day <- result.try(int.parse(string.slice(date_text, 6, 2)))
-      use hour <- result.try(int.parse(string.slice(time_text, 0, 2)))
-      use minute <- result.try(int.parse(string.slice(time_text, 2, 2)))
-      use second <- result.try(int.parse(string.slice(time_text, 4, 2)))
-      use month <- result.try(calendar.month_from_int(month))
-      let datetime =
-        DateTime(
-          calendar.Date(year, month, day),
-          civil_time(hour: hour, minute: minute, second: second),
-        )
-      case internal_calendar_is_valid_datetime(datetime) {
-        True -> Ok(datetime)
-        False -> Error(Nil)
-      }
-    }
+  }
+}
+
+fn ical_validator_fixed_digits(text: String, count: Int) -> Result(Int, Nil) {
+  case string.length(text) == count {
+    True -> parse_digits(text)
+    False -> Error(Nil)
   }
 }
 
@@ -4013,7 +4119,8 @@ fn ical_validator_parse_datetime_list(
   name: String,
   raw: String,
 ) -> Result(List(DateTime), IcalError) {
-  string.split(raw, ",") |> list.try_map(ical_validator_parse_datetime(name, _))
+  text_split(raw, on: ",")
+  |> list.try_map(ical_validator_parse_datetime(name, _))
 }
 
 /// Read VERSION from the calendar.
@@ -5511,9 +5618,9 @@ fn ical_emitter_render_raw_component(
 
 fn ical_emitter_quote_param_if_needed(value: String) -> String {
   case
-    string.contains(value, ":")
-    || string.contains(value, ";")
-    || string.contains(value, ",")
+    text_contains(value, ":")
+    || text_contains(value, ";")
+    || text_contains(value, ",")
   {
     True -> "\"" <> value <> "\""
     False -> value
@@ -5734,12 +5841,12 @@ fn ical_emitter_render_datetime(datetime: DateTime) -> String {
 
 fn ical_emitter_escape_text(s: String) -> String {
   s
-  |> string.replace("\r\n", "\n")
-  |> string.replace("\r", "\n")
-  |> string.replace("\\", "\\\\")
-  |> string.replace("\n", "\\n")
-  |> string.replace(",", "\\,")
-  |> string.replace(";", "\\;")
+  |> text_replace("\r\n", "\n")
+  |> text_replace("\r", "\n")
+  |> text_replace("\\", "\\\\")
+  |> text_replace("\n", "\\n")
+  |> text_replace(",", "\\,")
+  |> text_replace(";", "\\;")
 }
 
 fn ical_emitter_fold_line(line: String) -> List(String) {
@@ -5941,22 +6048,15 @@ fn ical_lexer_fold_lines(
   case physical_lines {
     [] -> list.reverse(acc)
     [first, ..rest] -> {
-      let is_continuation =
-        string.starts_with(first, " ") || string.starts_with(first, "\t")
-      let acc = case is_continuation, acc {
-        True, [previous, ..tail] -> [
-          LogicalLine(
-            ..previous,
-            text: previous.text <> string.drop_start(first, 1),
-          ),
-          ..tail
-        ]
+      let acc = case first, acc {
+        // Remove the space alone, not the grapheme it forms with a combining
+        // character after it.
+        " " <> continued, [previous, ..tail]
+        | "\t" <> continued, [previous, ..tail]
+        -> [LogicalLine(..previous, text: previous.text <> continued), ..tail]
         // A continuation with nothing before it is outside the RFC grammar;
         // keep it as a line of its own.
-        True, [] | False, _ -> [
-          LogicalLine(text: first, line: current_line),
-          ..acc
-        ]
+        _, _ -> [LogicalLine(text: text_copy(first), line: current_line), ..acc]
       }
       ical_lexer_fold_lines(rest, current_line + 1, acc)
     }
@@ -6007,7 +6107,14 @@ fn ical_lexer_parse_parameter(
 fn ical_lexer_strip_dquotes(value: String) -> Result(String, Nil) {
   case string.starts_with(value, "\""), string.ends_with(value, "\"") {
     // A lone quote is both the first and the last character, and becomes empty.
-    True, True -> Ok(value |> string.drop_start(1) |> string.drop_end(1))
+    True, True ->
+      text_split(value, on: "\"")
+      |> list.drop(1)
+      |> list.reverse
+      |> list.drop(1)
+      |> list.reverse
+      |> string.join("\"")
+      |> Ok
     False, False -> Ok(value)
     True, False | False, True -> Error(Nil)
   }
@@ -6017,65 +6124,52 @@ fn ical_lexer_split_at_unquoted(
   text: String,
   separator: String,
 ) -> Result(#(String, String), Nil) {
-  ical_lexer_split_at_loop(string.to_graphemes(text), separator, False, [])
+  ical_lexer_split_at_loop("", text, separator, False)
 }
 
 fn ical_lexer_split_at_loop(
-  graphemes: List(String),
+  before: String,
+  text: String,
   separator: String,
   in_quote: Bool,
-  acc: List(String),
 ) -> Result(#(String, String), Nil) {
-  case graphemes {
-    [] -> Error(Nil)
-    [grapheme, ..rest] if grapheme == separator && !in_quote ->
-      Ok(#(string.concat(list.reverse(acc)), string.concat(rest)))
-    [grapheme, ..rest] ->
-      ical_lexer_split_at_loop(
-        rest,
-        separator,
-        ical_lexer_quote_state(in_quote, after: grapheme),
-        [grapheme, ..acc],
-      )
+  case text_split_once(text, on: separator) {
+    Error(Nil) -> Error(Nil)
+    Ok(#(piece, rest)) -> {
+      let before = case before {
+        "" -> piece
+        _ -> before <> piece
+      }
+      case in_quote != ical_lexer_changes_quote_state(piece) {
+        False -> Ok(#(before, rest))
+        True ->
+          ical_lexer_split_at_loop(before <> separator, rest, separator, True)
+      }
+    }
   }
 }
 
-fn ical_lexer_quote_state(in_quote: Bool, after grapheme: String) -> Bool {
-  case grapheme {
-    "\"" -> !in_quote
-    _ -> in_quote
-  }
+// Whether the text holds an odd number of quotes.
+fn ical_lexer_changes_quote_state(text: String) -> Bool {
+  list.length(text_split(text, on: "\"")) % 2 == 0
 }
 
 fn ical_lexer_split_all_unquoted(
   text: String,
   separator: String,
 ) -> List(String) {
-  ical_lexer_split_all_loop(string.to_graphemes(text), separator, False, [], [])
+  ical_lexer_split_all_loop(text, separator, [])
 }
 
 fn ical_lexer_split_all_loop(
-  graphemes: List(String),
+  text: String,
   separator: String,
-  in_quote: Bool,
-  current: List(String),
   acc: List(String),
 ) -> List(String) {
-  case graphemes {
-    [] -> list.reverse([string.concat(list.reverse(current)), ..acc])
-    [grapheme, ..rest] if grapheme == separator && !in_quote ->
-      ical_lexer_split_all_loop(rest, separator, in_quote, [], [
-        string.concat(list.reverse(current)),
-        ..acc
-      ])
-    [grapheme, ..rest] ->
-      ical_lexer_split_all_loop(
-        rest,
-        separator,
-        ical_lexer_quote_state(in_quote, after: grapheme),
-        [grapheme, ..current],
-        acc,
-      )
+  case ical_lexer_split_at_unquoted(text, separator) {
+    Ok(#(item, rest)) ->
+      ical_lexer_split_all_loop(rest, separator, [item, ..acc])
+    Error(Nil) -> list.reverse([text, ..acc])
   }
 }
 
@@ -7527,7 +7621,7 @@ fn ical_admit_parameters(
   params: List(IcalParameter),
 ) -> Result(Nil, IcalEncodeError) {
   list.try_each(params, fn(param) {
-    case string.contains(param.value, "\"") {
+    case text_contains(param.value, "\"") {
       True ->
         Error(IcalInvalidParameterValue(property, param.name, param.value))
       False -> Ok(Nil)
@@ -7551,7 +7645,7 @@ fn ical_admit_date(
 
 fn ical_wire_year(year: Int) -> String {
   case year < 0 {
-    True -> "-" <> string.pad_start(int.to_string(0 - year), 3, "0")
+    True -> "-" <> internal_digits_pad3(0 - year)
     False -> internal_digits_pad4(year)
   }
 }
@@ -7813,7 +7907,7 @@ fn ical_parse_repeated_property(
   use parsed <- result.try(parse(property.raw_value))
   let forms = case property.name {
     "RDATE" | "EXDATE" ->
-      string.split(property.raw_value, ",")
+      text_split(property.raw_value, on: ",")
       |> list.map(ical_validator_value_form(
         property.name,
         property.parameters,

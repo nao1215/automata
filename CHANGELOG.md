@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `ical_parse`, `ical_encode`, `cron_parse_raw` and `cron_validate` take less time on both targets, most of all for long text on JavaScript.
+
+### Fixed
+
+- `ical_parse` keeps a combining character at the start of a folded line. A long summary with accents, joined emoji or variation selectors now survives `ical_encode` and `ical_parse` unchanged.
+- iCalendar text, parameter values and rules may start with a combining character. `ical_encode` output for such values failed to parse again, or lost its escapes on Erlang.
+- `ical_encode` rejects a parameter value with a quote before a combining character on Erlang too, and `ical_parse` rejects a lone backslash before a combining character as an invalid escape.
+- A cron day of week such as `7/2` starts at Sunday and equals `0/2`, as in croniter. It was accepted before but never fired.
+- `ical_parse` rejects signs inside a date or time, so `DTSTART:2026+1+1` is now an error. RFC 5545 allows digits only. A sign in front of a three-digit year such as `-0010101` is still accepted, because `ical_encode` writes years before 0 that way.
+- `cron_parse_raw` accepts CRLF between fields, as it already did for a single line feed or carriage return.
+- `path_normalize` finds a separator before a combining character on Erlang. A path such as `../` followed by a combining character was accepted there with its dot segment hidden.
+- `cron_validate` reports the same error on Erlang and JavaScript for a field with a combining character after a separator.
+
 ## [0.15.0] - 2026-11-23
 
 ### Changed

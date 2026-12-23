@@ -128,7 +128,21 @@ pub fn encode_rejects_invalid_calendar_day_and_time_test() {
 
 pub fn wire_year_boundaries_keep_negative_and_zero_years_test() {
   list.each(
-    [#(-999, "-999"), #(-1, "-001"), #(0, "0000"), #(9999, "9999")],
+    [
+      #(-999, "-999"),
+      #(-100, "-100"),
+      #(-99, "-099"),
+      #(-10, "-010"),
+      #(-1, "-001"),
+      #(0, "0000"),
+      #(9, "0009"),
+      #(10, "0010"),
+      #(99, "0099"),
+      #(100, "0100"),
+      #(999, "0999"),
+      #(1000, "1000"),
+      #(9999, "9999"),
+    ],
     fn(row) {
       let value = s.raw(row.0, 1, 1, 0, 0, 0, 0)
       let assert Ok(wire) =

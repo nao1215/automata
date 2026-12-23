@@ -1015,3 +1015,100 @@ pub fn validate_rejects_quartz_hash_letter_test() {
   assert validate_text("H * * * *")
     == Error(a.CronUnsupportedSyntax(field: a.CronMinute, value: "H"))
 }
+
+fn days_of_week(field: String) -> List(Int) {
+  let assert a.CronValues(items) =
+    cron_day_of_week(parse_and_validate("0 0 * * " <> field))
+  old_cron_validator_selector_values(
+    a.CronValues(items),
+    0,
+    7,
+    normalize_day_of_week: True,
+  )
+}
+
+pub fn step_from_day_of_week_seven_starts_at_sunday_test() {
+  // croniter 8.0.1 folds 7 into 0 before it expands the step, so 7/N equals
+  // 0/N. Vixie cron has no N/step form.
+  assert days_of_week("7/1") == [0, 1, 2, 3, 4, 5, 6]
+  assert days_of_week("7/2") == [0, 2, 4, 6]
+  assert days_of_week("7/3") == [0, 3, 6]
+  assert days_of_week("7/7") == [0]
+  assert days_of_week("7/8") == [0]
+  assert days_of_week("1,7/4") == [0, 1, 4]
+  list.each(["1", "2", "3", "4", "5", "6", "7", "8"], fn(step) {
+    assert days_of_week("7/" <> step) == days_of_week("0/" <> step)
+    assert days_of_week("7/" <> step) == days_of_week("SUN/" <> step)
+  })
+}
+
+pub fn step_from_other_days_of_week_keeps_its_start_test() {
+  assert days_of_week("6/1") == [6]
+  assert days_of_week("5/2") == [5]
+  assert days_of_week("1/2") == [1, 3, 5]
+  assert days_of_week("7-7/2") == [0]
+  assert days_of_week("5-7/2") == [0, 5]
+}
+
+pub fn step_from_last_value_of_a_field_selects_that_value_test() {
+  let schedule =
+    a.schedule_from_cron(parse_and_validate("59/2 23/2 31/2 12/2 *"))
+  assert a.schedule_next(schedule, after: vdt(2026, 1, 1, 0, 0, 0))
+    == Ok(Some(vdt(2026, 12, 31, 23, 59, 0)))
+}
+
+pub fn step_from_day_of_week_seven_keeps_its_text_and_fires_test() {
+  let spec = parse_and_validate("0 9 * * 7/7")
+  assert a.cron_to_string(spec: spec) == "0 9 * * 7/7"
+  // 2026-05-17 is a Sunday.
+  assert a.schedule_next(
+      a.schedule_from_cron(spec),
+      after: vdt(2026, 5, 11, 0, 0, 0),
+    )
+    == Ok(Some(vdt(2026, 5, 17, 9, 0, 0)))
+}
+
+pub fn parse_splits_fields_on_crlf_test() {
+  let expected =
+    Ok(a.RawCron(
+      minute: "1",
+      hour: "2",
+      day_of_month: "3",
+      month: "4",
+      day_of_week: "5",
+    ))
+  assert a.cron_parse_raw(input: "1\r\n2\r\n3\r\n4\r\n5") == expected
+  assert a.cron_parse_raw(input: "\r\n1 2 3 4 5\r\n") == expected
+  assert a.cron_parse_raw(input: "1 \r\n 2\t\r\n3\r\n\r\n4\n\r5") == expected
+  assert a.cron_parse_raw(input: "1 2 3 4\r\n")
+    == Error(a.CronParseInvalidFieldCount(expected: 5, actual: 4))
+}
+
+pub fn parse_splits_fields_before_combining_character_test() {
+  assert a.cron_parse_raw(input: "1 \u{0301} 3 4 5")
+    == Ok(a.RawCron(
+      minute: "1",
+      hour: "\u{0301}",
+      day_of_month: "3",
+      month: "4",
+      day_of_week: "5",
+    ))
+}
+
+pub fn validate_names_the_error_before_combining_character_test() {
+  // Both targets report the same error for a separator or a reserved letter
+  // that has a combining character after it.
+  assert validate_text("5/\u{0301} * * * *")
+    == Error(a.CronInvalidStep(field: a.CronMinute, value: "5/\u{0301}"))
+  assert validate_text("5-\u{0301} * * * *")
+    == Error(a.CronInvalidNumber(field: a.CronMinute, value: "\u{0301}"))
+  assert validate_text("5-\u{0301}/2 * * * *")
+    == Error(a.CronInvalidNumber(field: a.CronMinute, value: "\u{0301}"))
+  assert validate_text("5,\u{0301} * * * *")
+    == Error(a.CronInvalidNumber(field: a.CronMinute, value: "\u{0301}"))
+  list.each(["?", "L", "W", "#", "H"], fn(letter) {
+    let value = letter <> "\u{0301}"
+    assert validate_text(value <> " * * * *")
+      == Error(a.CronUnsupportedSyntax(field: a.CronMinute, value: value))
+  })
+}
