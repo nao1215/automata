@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-24
+
 ### Changed
 
 - `ical_parse`, `ical_encode`, `cron_parse_raw` and `cron_validate` take less time on both targets, most of all for long text on JavaScript.
