@@ -1,6 +1,5 @@
 import automata as a
-import gleam/option.{None}
-import gleam/result
+import gleam/option.{None, Some}
 import gleeunit/should
 import regression_canonical_support as s
 
@@ -223,13 +222,12 @@ pub fn count_is_exact_between_two_dates_far_from_year_zero_test() {
   matches("1728000") |> should.equal(Ok(False))
 }
 
-pub fn cron_search_stops_after_one_calendar_cycle_test() {
-  // The search must settle on an answer within one 400-year cycle instead of
-  // running into the work limit, whichever days the step selects.
+pub fn cron_step_from_day_of_week_seven_finds_the_next_day_test() {
+  // This expression used to select no day at all, so the search ran through
+  // the whole 400-year cycle.
   let assert Ok(raw) = a.cron_parse_raw(input: "0 0 * * 7/1")
   let assert Ok(cron) = a.cron_validate(raw: raw)
   a.schedule_from_cron(cron)
   |> a.schedule_next(after: s.valid(2026, 1, 1, 0, 0, 0))
-  |> result.is_ok
-  |> should.be_true
+  |> should.equal(Ok(Some(s.valid(2026, 1, 2, 0, 0, 0))))
 }

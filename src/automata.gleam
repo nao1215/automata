@@ -1902,6 +1902,10 @@ fn cron_validator_item_values(item: CronItem, min: Int, max: Int) -> List(Int) {
     CronStep(base, step) ->
       case base {
         CronStepAny -> cron_validator_stepped_values(min, max, step)
+        // Only 7 in day of week lies past the end of its field. It is Sunday,
+        // the first day.
+        CronStepExact(start) if start > max ->
+          cron_validator_stepped_values(min, max, step)
         CronStepExact(start) -> cron_validator_stepped_values(start, max, step)
         CronStepRange(start, end) ->
           cron_validator_stepped_values(start, end, step)

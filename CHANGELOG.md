@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ical_parse` keeps a combining character at the start of a folded line. A long summary with accents, joined emoji or variation selectors now survives `ical_encode` and `ical_parse` unchanged.
 - iCalendar text, parameter values and rules may start with a combining character. `ical_encode` output for such values failed to parse again, or lost its escapes on Erlang.
 - `ical_encode` rejects a parameter value with a quote before a combining character on Erlang too, and `ical_parse` rejects a lone backslash before a combining character as an invalid escape.
+- A cron day of week such as `7/2` starts at Sunday and equals `0/2`, as in croniter. It was accepted before but never fired.
 
 ## [0.15.0] - 2026-11-23
 
