@@ -49,7 +49,7 @@ After the internal cleanup of 2026-12-23 the score is 90.6% with 52 survivors. O
 <!-- mutation:start -->
 | Module | Killed | Lived | Timed out | Score |
 |---|---:|---:|---:|---:|
-| `automata` | 499 | 51 | 0 | 90.7% |
+| `automata` | 510 | 51 | 0 | 90.9% |
 | `automata/retry/internal/prng` | 1 | 1 | 0 | 50.0% |
-| all | 500 | 52 | 0 | 90.6% |
+| all | 511 | 52 | 0 | 90.8% |
 <!-- mutation:end -->
