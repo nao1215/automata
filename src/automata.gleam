@@ -2117,13 +2117,24 @@ fn internal_gregorian_longest_month(month: Int) -> Int {
 }
 
 fn internal_digits_pad2(value: Int) -> String {
-  string.pad_start(int.to_string(value), to: 2, with: "0")
+  case value >= 0 && value < 10 {
+    True -> "0" <> int.to_string(value)
+    False -> int.to_string(value)
+  }
 }
 
 fn internal_digits_pad4(value: Int) -> String {
   case value < 0 {
     True -> "-" <> internal_digits_pad4(0 - value)
-    False -> string.pad_start(int.to_string(value), to: 4, with: "0")
+    False if value < 1000 -> "0" <> internal_digits_pad3(value)
+    False -> int.to_string(value)
+  }
+}
+
+fn internal_digits_pad3(value: Int) -> String {
+  case value < 100 {
+    True -> "0" <> internal_digits_pad2(value)
+    False -> int.to_string(value)
   }
 }
 
@@ -7634,7 +7645,7 @@ fn ical_admit_date(
 
 fn ical_wire_year(year: Int) -> String {
   case year < 0 {
-    True -> "-" <> string.pad_start(int.to_string(0 - year), 3, "0")
+    True -> "-" <> internal_digits_pad3(0 - year)
     False -> internal_digits_pad4(year)
   }
 }
