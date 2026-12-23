@@ -178,24 +178,16 @@ pub fn event_continue_from(
   source source: Source,
   body body: body,
 ) -> Event(body) {
-  let parent_meta = parent.metadata
-  let chained =
-    Metadata(
-      correlation_id: parent_meta.correlation_id,
-      causation_id: Some(parent.id),
-      trace_id: parent_meta.trace_id,
-      attributes: parent_meta.attributes,
-    )
   Event(
     id: id,
     occurred_at: occurred_at,
     source: source,
     body: body,
-    metadata: chained,
+    metadata: Metadata(..parent.metadata, causation_id: Some(parent.id)),
   )
 }
 
-const retry_max_safe_milliseconds: Int = 9_007_199_254_740_991
+const max_safe_integer: Int = 9_007_199_254_740_991
 
 /// Whether the failed operation may be retried. Permanent failures stop before policy and attempt-limit checks.
 pub type FailureKind {
@@ -362,24 +354,9 @@ pub fn retry_jitter(
 ) -> RetryPolicy {
   case policy {
     NoRetry -> NoRetry
-    Fixed(delay: d, max_attempts: m, jitter: _) ->
-      Fixed(delay: d, max_attempts: m, jitter: jitter)
-    Exponential(initial: i, multiplier: mu, max_attempts: m, jitter: _) ->
-      Exponential(initial: i, multiplier: mu, max_attempts: m, jitter: jitter)
-    CappedExponential(
-      initial: i,
-      multiplier: mu,
-      cap: c,
-      max_attempts: m,
-      jitter: _,
-    ) ->
-      CappedExponential(
-        initial: i,
-        multiplier: mu,
-        cap: c,
-        max_attempts: m,
-        jitter: jitter,
-      )
+    Fixed(..) -> Fixed(..policy, jitter:)
+    Exponential(..) -> Exponential(..policy, jitter:)
+    CappedExponential(..) -> CappedExponential(..policy, jitter:)
   }
 }
 
@@ -427,24 +404,30 @@ pub fn retry_decide(
   ctx ctx: RetryContext,
   failure failure: FailureKind,
 ) -> RetryDecision {
-  let next_attempt = ctx.attempt + 1
   case failure {
     Permanent ->
-      GiveUp(reason: PermanentFailureSignaled(at_attempt: next_attempt))
+      GiveUp(reason: PermanentFailureSignaled(at_attempt: ctx.attempt + 1))
     Transient ->
       case ctx.policy {
         NoRetry -> GiveUp(reason: PolicyDisallowsRetry)
-        Fixed(delay: d, max_attempts: m, jitter: j) ->
-          retry_decide_fixed(ctx, d, m, j, next_attempt)
-        Exponential(initial: i, multiplier: mu, max_attempts: m, jitter: j) ->
-          retry_decide_exponential(ctx, i, mu, None, m, j, next_attempt)
-        CappedExponential(
-          initial: i,
-          multiplier: mu,
-          cap: c,
-          max_attempts: m,
-          jitter: j,
-        ) -> retry_decide_exponential(ctx, i, mu, Some(c), m, j, next_attempt)
+        Fixed(delay:, max_attempts:, jitter:) ->
+          retry_decide_transient(ctx, max_attempts, jitter, fn(_) {
+            Ok(retry_duration_milliseconds(duration: delay))
+          })
+        Exponential(initial:, multiplier:, max_attempts:, jitter:) ->
+          retry_decide_transient(
+            ctx,
+            max_attempts,
+            jitter,
+            retry_exponential_delay(initial, multiplier, None, _),
+          )
+        CappedExponential(initial:, multiplier:, cap:, max_attempts:, jitter:) ->
+          retry_decide_transient(
+            ctx,
+            max_attempts,
+            jitter,
+            retry_exponential_delay(initial, multiplier, Some(cap), _),
+          )
       }
   }
 }
@@ -454,93 +437,51 @@ fn retry_validate_exponential_params(
   multiplier: Int,
   max_attempts: Int,
 ) -> Result(Nil, RetryError) {
-  case retry_duration_milliseconds(duration: initial) <= 0 {
+  let initial_ms = retry_duration_milliseconds(duration: initial)
+  case initial_ms <= 0, multiplier < 2, max_attempts <= 0 {
+    True, _, _ -> Error(InitialDelayMustBePositive(initial_ms))
+    False, True, _ -> Error(MultiplierMustBeAtLeastTwo(multiplier))
+    False, False, True -> Error(MaxAttemptsMustBePositive(max_attempts))
+    False, False, False -> Ok(Nil)
+  }
+}
+
+// `base_delay` receives the attempt that just failed, counted from one, and
+// returns milliseconds or an overflow.
+fn retry_decide_transient(
+  context: RetryContext,
+  max_attempts: Int,
+  jitter: Jitter,
+  base_delay: fn(Int) -> Result(Int, Nil),
+) -> RetryDecision {
+  let attempt = context.attempt + 1
+  case attempt >= max_attempts {
     True ->
-      Error(
-        InitialDelayMustBePositive(
-          actual_milliseconds: retry_duration_milliseconds(duration: initial),
-        ),
-      )
+      GiveUp(reason: MaxAttemptsReached(attempts: attempt, limit: max_attempts))
     False ->
-      case multiplier < 2 {
-        True -> Error(MultiplierMustBeAtLeastTwo(actual: multiplier))
-        False ->
-          case max_attempts <= 0 {
-            True -> Error(MaxAttemptsMustBePositive(actual: max_attempts))
-            False -> Ok(Nil)
-          }
+      case base_delay(attempt) {
+        Error(Nil) -> GiveUp(reason: DelayOverflow(at_attempt: attempt))
+        Ok(base_ms) -> {
+          let #(final_ms, next_prng) =
+            retry_apply_jitter(base_ms, jitter, context.prng)
+          retry_finish_decision(context, final_ms, attempt, next_prng)
+        }
       }
   }
 }
 
-fn retry_decide_fixed(
-  ctx: RetryContext,
-  delay: duration.Duration,
-  max_attempts: Int,
-  jitter: Jitter,
-  next_attempt: Int,
-) -> RetryDecision {
-  case next_attempt >= max_attempts {
-    True ->
-      GiveUp(reason: MaxAttemptsReached(
-        attempts: next_attempt,
-        limit: max_attempts,
-      ))
-    False -> {
-      let base_ms = retry_duration_milliseconds(duration: delay)
-      let #(final_ms, next_prng) = retry_apply_jitter(base_ms, jitter, ctx.prng)
-      retry_finish_decision(ctx, final_ms, next_attempt, next_prng)
-    }
-  }
-}
-
-fn retry_decide_exponential(
-  ctx: RetryContext,
+fn retry_exponential_delay(
   initial: duration.Duration,
   multiplier: Int,
   cap: Option(duration.Duration),
-  max_attempts: Int,
-  jitter: Jitter,
-  next_attempt: Int,
-) -> RetryDecision {
-  case next_attempt >= max_attempts {
-    True ->
-      GiveUp(reason: MaxAttemptsReached(
-        attempts: next_attempt,
-        limit: max_attempts,
-      ))
-    False -> {
-      let initial_ms = retry_duration_milliseconds(duration: initial)
-      let cap_ms = case cap {
-        Some(c) -> Some(retry_duration_milliseconds(duration: c))
-        None -> None
-      }
-      case
-        retry_compute_exponential_base(
-          initial_ms,
-          multiplier,
-          next_attempt,
-          cap_ms,
-        )
-      {
-        Error(Nil) -> GiveUp(reason: DelayOverflow(at_attempt: next_attempt))
-        Ok(base_ms) -> {
-          let #(final_ms, next_prng) =
-            retry_apply_jitter(base_ms, jitter, ctx.prng)
-          retry_finish_decision(ctx, final_ms, next_attempt, next_prng)
-        }
-      }
-    }
-  }
-}
-
-fn retry_compute_exponential_base(
-  initial_ms: Int,
-  multiplier: Int,
-  next_attempt: Int,
-  cap_ms: Option(Int),
+  attempt: Int,
 ) -> Result(Int, Nil) {
-  retry_exponential_step(initial_ms, multiplier, next_attempt - 1, cap_ms)
+  retry_exponential_step(
+    retry_duration_milliseconds(duration: initial),
+    multiplier,
+    attempt - 1,
+    option.map(cap, retry_duration_milliseconds),
+  )
 }
 
 fn retry_exponential_step(
@@ -549,59 +490,20 @@ fn retry_exponential_step(
   remaining_steps: Int,
   cap_ms: Option(Int),
 ) -> Result(Int, Nil) {
-  case remaining_steps <= 0 {
-    True ->
-      case cap_ms {
-        Some(c) ->
-          case current > c {
-            True -> Ok(c)
-            False -> Ok(current)
-          }
-        None -> Ok(current)
-      }
-    False ->
-      case cap_ms {
-        Some(c) ->
-          case current >= c {
-            True -> Ok(c)
-            False ->
-              retry_advance_or_overflow(
-                current,
-                multiplier,
-                remaining_steps,
-                cap_ms,
-              )
-          }
-        None ->
-          retry_advance_or_overflow(
-            current,
+  case cap_ms {
+    Some(cap) if current >= cap -> Ok(cap)
+    Some(_) | None ->
+      case remaining_steps <= 0, current > max_safe_integer / multiplier {
+        True, _ -> Ok(current)
+        False, True -> option.to_result(cap_ms, Nil)
+        False, False ->
+          retry_exponential_step(
+            current * multiplier,
             multiplier,
-            remaining_steps,
+            remaining_steps - 1,
             cap_ms,
           )
       }
-  }
-}
-
-fn retry_advance_or_overflow(
-  current: Int,
-  multiplier: Int,
-  remaining_steps: Int,
-  cap_ms: Option(Int),
-) -> Result(Int, Nil) {
-  case current > retry_max_safe_milliseconds / multiplier {
-    True ->
-      case cap_ms {
-        Some(c) -> Ok(c)
-        None -> Error(Nil)
-      }
-    False ->
-      retry_exponential_step(
-        current * multiplier,
-        multiplier,
-        remaining_steps - 1,
-        cap_ms,
-      )
   }
 }
 
@@ -648,7 +550,7 @@ fn retry_finish_decision(
   next_prng: prng.PrngState,
 ) -> RetryDecision {
   let prev_cum = retry_duration_milliseconds(duration: ctx.cumulative_delay)
-  case final_ms > retry_max_safe_milliseconds - prev_cum {
+  case final_ms > max_safe_integer - prev_cum {
     True -> GiveUp(reason: DelayOverflow(at_attempt: next_attempt))
     False -> {
       let new_cum = duration.milliseconds(prev_cum + final_ms)
@@ -665,59 +567,27 @@ fn retry_finish_decision(
   }
 }
 
-fn filesystem_diff_diff(
-  prev prev: Snapshot,
-  curr curr: Snapshot,
-  watch watch: Set(Op),
-) -> List(WatchEvent) {
-  // A watch without Rename gets the Remove and Create pair, so a move is
-  // still visible to a Create or Remove subscriber.
-  let fold_renames = set.contains(watch, Rename)
-  let renames = case fold_renames {
-    True -> filesystem_diff_detect_renames(prev, curr)
-    False -> dict.new()
-  }
-  let suppressed_old_paths =
-    filesystem_diff_renames_suppressed_paths(renames, curr)
-  let union = filesystem_diff_path_union(prev, curr)
-
-  union
-  |> list.filter_map(fn(key) {
-    case set.contains(suppressed_old_paths, key) {
-      True -> Error(Nil)
-      False ->
-        filesystem_diff_build_event_for(key, prev, curr, renames)
-        |> filesystem_diff_apply_op_mask(watch)
-    }
-  })
-  |> list.sort(fn(a, b) {
-    string.compare(
-      path_to_string(path: filesystem_event_path(event: a)),
-      path_to_string(path: filesystem_event_path(event: b)),
-    )
-  })
-}
-
 fn filesystem_diff_compare_entry(
   old old: Option(Entry),
   new new: Option(Entry),
 ) -> Set(Op) {
   case old, new {
     None, None -> set.new()
-    None, Some(e) -> filesystem_diff_ops_for_creation(e)
+    None, Some(new) -> filesystem_diff_ops_for_creation(new)
     Some(_), None -> set.from_list([Remove])
-    Some(o), Some(n) ->
-      case entry_kind(entry: o) == entry_kind(entry: n) {
-        False -> set.from_list([Remove, Create])
-        True -> filesystem_diff_ops_for_modification(o, n)
+    Some(old), Some(new) ->
+      case old.file_id, new.file_id {
+        // A changed identity is a replacement even when metadata is unchanged.
+        // apply_rename folds this pair only if this path is a rename
+        // destination.
+        Some(old_id), Some(new_id) if old_id != new_id ->
+          set.insert(filesystem_diff_ops_for_creation(new), Remove)
+        Some(_), _ | None, _ ->
+          case old.kind == new.kind {
+            False -> set.from_list([Remove, Create])
+            True -> filesystem_diff_ops_for_modification(old, new)
+          }
       }
-  }
-}
-
-fn filesystem_diff_replaced(old: Entry, new: Entry) -> Bool {
-  case entry_file_id(entry: old), entry_file_id(entry: new) {
-    Some(old_id), Some(new_id) -> old_id != new_id
-    _, _ -> False
   }
 }
 
@@ -744,11 +614,9 @@ fn filesystem_diff_ops_for_modification(old: Entry, new: Entry) -> Set(Op) {
 }
 
 fn filesystem_diff_content_changed(old: Entry, new: Entry) -> Bool {
-  case filesystem_entry_entries_have_both_hashes(a: old, b: new) {
-    True -> !filesystem_entry_entries_content_hash_equal(a: old, b: new)
-    False ->
-      entry_size(entry: old) != entry_size(entry: new)
-      || entry_mtime(entry: old) != entry_mtime(entry: new)
+  case old.content_hash, new.content_hash {
+    Some(old_hash), Some(new_hash) -> old_hash != new_hash
+    Some(_), None | None, _ -> old.size != new.size || old.mtime != new.mtime
   }
 }
 
@@ -757,40 +625,17 @@ fn filesystem_diff_build_event_for(
   prev: Snapshot,
   curr: Snapshot,
   renames: Dict(String, NormalizedPath),
+  observing: Set(Op),
 ) -> Result(WatchEvent, Nil) {
   let prev_entry = filesystem_snapshot_lookup_by_key(prev, key)
   let curr_entry = filesystem_snapshot_lookup_by_key(curr, key)
-  let base_ops = case prev_entry, curr_entry {
-    // A changed identity is a replacement even when metadata is unchanged.
-    // apply_rename folds this pair only if this path is a rename destination.
-    Some(o), Some(n) ->
-      case filesystem_diff_replaced(o, n) {
-        True -> set.insert(filesystem_diff_ops_for_creation(n), Remove)
-        False -> filesystem_diff_compare_entry(old: prev_entry, new: curr_entry)
-      }
-    _, _ -> filesystem_diff_compare_entry(old: prev_entry, new: curr_entry)
-  }
-  let #(final_ops, renamed_from) =
+  let base_ops = filesystem_diff_compare_entry(old: prev_entry, new: curr_entry)
+  let #(ops, renamed_from) =
     filesystem_diff_apply_rename(key, base_ops, prev, curr_entry, renames)
-  case set.size(final_ops) == 0 {
-    True -> Error(Nil)
-    False -> {
-      let target_path = filesystem_diff_primary_path(curr_entry, prev_entry)
-      case target_path {
-        None -> Error(Nil)
-        Some(p) ->
-          case
-            filesystem_event(
-              path: p,
-              ops: final_ops,
-              renamed_from: renamed_from,
-            )
-          {
-            Ok(ev) -> Ok(ev)
-            Error(_) -> Error(Nil)
-          }
-      }
-    }
+  let observed = set.intersection(ops, observing)
+  case option.or(curr_entry, prev_entry), set.is_empty(observed) {
+    Some(entry), False -> Ok(WatchEvent(entry.path, observed, renamed_from))
+    Some(_), True | None, _ -> Error(Nil)
   }
 }
 
@@ -820,38 +665,6 @@ fn filesystem_diff_apply_rename(
           let with_rename = set.insert(modification_ops, Rename)
           #(with_rename, Some(from))
         }
-      }
-  }
-}
-
-fn filesystem_diff_apply_op_mask(
-  result: Result(WatchEvent, Nil),
-  watch: Set(Op),
-) -> Result(WatchEvent, Nil) {
-  use event <- result.try(result)
-  let masked = set.intersection(event.ops, watch)
-  case set.is_empty(masked) {
-    True -> Error(Nil)
-    False -> {
-      let renamed_from = case set.contains(masked, Rename) {
-        True -> event.renamed_from
-        False -> None
-      }
-      Ok(WatchEvent(event.path, masked, renamed_from))
-    }
-  }
-}
-
-fn filesystem_diff_primary_path(
-  curr_entry: Option(Entry),
-  prev_entry: Option(Entry),
-) -> Option(NormalizedPath) {
-  case curr_entry {
-    Some(e) -> Some(entry_path(entry: e))
-    None ->
-      case prev_entry {
-        Some(e) -> Some(entry_path(entry: e))
-        None -> None
       }
   }
 }
@@ -940,14 +753,13 @@ fn filesystem_diff_holds_file_id(
 fn filesystem_diff_group_by_file_id(
   entries: List(Entry),
 ) -> Dict(String, List(Entry)) {
-  list.fold(entries, dict.new(), fn(acc, e) {
-    case entry_file_id(entry: e) {
+  list.fold(entries, dict.new(), fn(acc, entry) {
+    case entry.file_id {
       None -> acc
       Some(id) ->
-        case dict.get(acc, id) {
-          Ok(existing) -> dict.insert(acc, id, [e, ..existing])
-          Error(Nil) -> dict.insert(acc, id, [e])
-        }
+        dict.upsert(acc, id, fn(existing) {
+          [entry, ..option.unwrap(existing, [])]
+        })
     }
   })
 }
@@ -1000,8 +812,6 @@ fn filesystem_op_canonical_order() -> List(Op) {
   [Create, Write, Remove, Rename, Chmod]
 }
 
-const fsevent_entry_max_safe_int: Int = 9_007_199_254_740_991
-
 /// A validated filesystem observation supplied by the caller.
 ///
 /// Size and modification time are nonnegative safe integers on both targets. Optional hash and identity strings are nonempty when present; mode is stored as supplied. The caller chooses consistent modification-time units.
@@ -1028,38 +838,15 @@ pub fn entry_file(
   content_hash content_hash: Option(String),
   file_id file_id: Option(String),
 ) -> Result(Entry, FilesystemError) {
-  case filesystem_entry_validate_size(size) {
-    Error(error) -> Error(error)
-    Ok(_) ->
-      case filesystem_entry_validate_mtime(mtime) {
-        Error(error) -> Error(error)
-        Ok(_) ->
-          case
-            filesystem_entry_validate_optional_string(
-              "content_hash",
-              content_hash,
-            )
-          {
-            Error(error) -> Error(error)
-            Ok(_) ->
-              case
-                filesystem_entry_validate_optional_string("file_id", file_id)
-              {
-                Error(error) -> Error(error)
-                Ok(_) ->
-                  Ok(Entry(
-                    path: path,
-                    kind: File,
-                    size: size,
-                    mtime: mtime,
-                    mode: mode,
-                    content_hash: content_hash,
-                    file_id: file_id,
-                  ))
-              }
-          }
-      }
-  }
+  filesystem_entry_validate(Entry(
+    path:,
+    kind: File,
+    size:,
+    mtime:,
+    mode:,
+    content_hash:,
+    file_id:,
+  ))
 }
 
 /// Validate a directory observation, storing size zero and no content hash.
@@ -1071,7 +858,15 @@ pub fn entry_directory(
   mode mode: Int,
   file_id file_id: Option(String),
 ) -> Result(Entry, FilesystemError) {
-  filesystem_entry_build_non_file(path, Directory, mtime, mode, file_id)
+  filesystem_entry_validate(Entry(
+    path:,
+    kind: Directory,
+    size: 0,
+    mtime:,
+    mode:,
+    content_hash: None,
+    file_id:,
+  ))
 }
 
 /// Validate a symbolic-link observation, storing size zero and no content hash.
@@ -1083,7 +878,15 @@ pub fn entry_symlink(
   mode mode: Int,
   file_id file_id: Option(String),
 ) -> Result(Entry, FilesystemError) {
-  filesystem_entry_build_non_file(path, Symlink, mtime, mode, file_id)
+  filesystem_entry_validate(Entry(
+    path:,
+    kind: Symlink,
+    size: 0,
+    mtime:,
+    mode:,
+    content_hash: None,
+    file_id:,
+  ))
 }
 
 /// Read the entry's normalized path.
@@ -1121,65 +924,34 @@ pub fn entry_file_id(entry entry: Entry) -> Option(String) {
   entry.file_id
 }
 
-fn filesystem_entry_entries_content_hash_equal(a a: Entry, b b: Entry) -> Bool {
-  case a.content_hash, b.content_hash {
-    Some(left), Some(right) -> left == right
-    _, _ -> False
-  }
-}
-
-fn filesystem_entry_entries_have_both_hashes(a a: Entry, b b: Entry) -> Bool {
-  case a.content_hash, b.content_hash {
-    Some(_), Some(_) -> True
-    _, _ -> False
-  }
-}
-
-fn filesystem_entry_build_non_file(
-  path: NormalizedPath,
-  kind: EntryKind,
-  mtime: Int,
-  mode: Int,
-  file_id: Option(String),
-) -> Result(Entry, FilesystemError) {
-  case filesystem_entry_validate_mtime(mtime) {
-    Error(error) -> Error(error)
-    Ok(_) ->
-      case filesystem_entry_validate_optional_string("file_id", file_id) {
-        Error(error) -> Error(error)
-        Ok(_) ->
-          Ok(Entry(
-            path: path,
-            kind: kind,
-            size: 0,
-            mtime: mtime,
-            mode: mode,
-            content_hash: None,
-            file_id: file_id,
-          ))
-      }
-  }
-}
-
-fn filesystem_entry_validate_size(size: Int) -> Result(Nil, FilesystemError) {
-  filesystem_entry_validate_non_negative_bounded("size", size)
-}
-
-fn filesystem_entry_validate_mtime(mtime: Int) -> Result(Nil, FilesystemError) {
-  filesystem_entry_validate_non_negative_bounded("mtime", mtime)
+fn filesystem_entry_validate(entry: Entry) -> Result(Entry, FilesystemError) {
+  use Nil <- result.try(filesystem_entry_validate_non_negative_bounded(
+    "size",
+    entry.size,
+  ))
+  use Nil <- result.try(filesystem_entry_validate_non_negative_bounded(
+    "mtime",
+    entry.mtime,
+  ))
+  use Nil <- result.try(filesystem_entry_validate_optional_string(
+    "content_hash",
+    entry.content_hash,
+  ))
+  use Nil <- result.map(filesystem_entry_validate_optional_string(
+    "file_id",
+    entry.file_id,
+  ))
+  entry
 }
 
 fn filesystem_entry_validate_non_negative_bounded(
   field: String,
   value: Int,
 ) -> Result(Nil, FilesystemError) {
-  case value < 0 {
-    True -> Error(NegativeEntryField(field: field, actual: value))
-    False ->
-      case value > fsevent_entry_max_safe_int {
-        True -> Error(EntryFieldOverflow(field: field, actual: value))
-        False -> Ok(Nil)
-      }
+  case value < 0, value > max_safe_integer {
+    True, _ -> Error(NegativeEntryField(field: field, actual: value))
+    False, True -> Error(EntryFieldOverflow(field: field, actual: value))
+    False, False -> Ok(Nil)
   }
 }
 
@@ -1218,44 +990,20 @@ pub opaque type NormalizedPath {
 pub fn path_normalize(
   path path: String,
 ) -> Result(NormalizedPath, FilesystemError) {
-  use _ <- result.try(filesystem_path_reject_empty(path))
-  use _ <- result.try(filesystem_path_reject_null_byte(path))
   let unified = string.replace(path, "\\", "/")
-  use _ <- result.try(filesystem_path_reject_unc_prefix(path, unified))
-  let raw_segments = string.split(unified, "/")
-  let segments = list.filter(raw_segments, fn(s) { s != "" })
-  use _ <- result.try(filesystem_path_validate_segments(path, segments))
-  Ok(filesystem_path_build(unified, segments))
-}
-
-fn filesystem_path_reject_empty(path: String) -> Result(Nil, FilesystemError) {
-  case path {
-    "" -> Error(EmptyPath)
-    _ -> Ok(Nil)
+  let is_unc =
+    string.starts_with(unified, "//") && !string.starts_with(unified, "///")
+  case path == "", string.contains(path, "\u{0000}"), is_unc {
+    True, _, _ -> Error(EmptyPath)
+    False, True, _ -> Error(PathContainsNullByte(path: path))
+    False, False, True -> Error(UncPathNotSupported(path: path))
+    False, False, False -> {
+      let segments =
+        string.split(unified, "/") |> list.filter(fn(s) { s != "" })
+      use Nil <- result.map(filesystem_path_validate_segments(path, segments))
+      filesystem_path_build(unified, segments)
+    }
   }
-}
-
-fn filesystem_path_reject_null_byte(
-  path: String,
-) -> Result(Nil, FilesystemError) {
-  case string.contains(path, "\u{0000}") {
-    True -> Error(PathContainsNullByte(path: path))
-    False -> Ok(Nil)
-  }
-}
-
-fn filesystem_path_reject_unc_prefix(
-  original: String,
-  unified: String,
-) -> Result(Nil, FilesystemError) {
-  case filesystem_path_is_unc_prefix(unified) {
-    True -> Error(UncPathNotSupported(path: original))
-    False -> Ok(Nil)
-  }
-}
-
-fn filesystem_path_is_unc_prefix(unified: String) -> Bool {
-  string.starts_with(unified, "//") && !string.starts_with(unified, "///")
 }
 
 /// Read the normalized path string.
@@ -1280,27 +1028,19 @@ pub fn path_starts_with(
   path path: NormalizedPath,
   prefix prefix: NormalizedPath,
 ) -> Bool {
-  case prefix.absolute == path.absolute {
-    False -> False
-    True -> filesystem_path_segments_start_with(path.segments, prefix.segments)
-  }
+  prefix.absolute == path.absolute
+  && filesystem_path_segments_start_with(path.segments, prefix.segments)
 }
 
 fn filesystem_path_segments_start_with(
   path: List(String),
   prefix: List(String),
 ) -> Bool {
-  case prefix {
-    [] -> True
-    [head_prefix, ..rest_prefix] ->
-      case path {
-        [] -> False
-        [head_path, ..rest_path] ->
-          case head_path == head_prefix {
-            False -> False
-            True -> filesystem_path_segments_start_with(rest_path, rest_prefix)
-          }
-      }
+  case prefix, path {
+    [], _ -> True
+    [expected, ..prefix], [segment, ..path] if segment == expected ->
+      filesystem_path_segments_start_with(path, prefix)
+    [_, ..], _ -> False
   }
 }
 
@@ -1308,78 +1048,19 @@ fn filesystem_path_validate_segments(
   original: String,
   segments: List(String),
 ) -> Result(Nil, FilesystemError) {
-  case segments {
-    [] -> Ok(Nil)
-    [head, ..rest] ->
-      case head {
-        "." -> Error(PathContainsDotSegment(path: original, segment: "."))
-        ".." -> Error(PathContainsDotSegment(path: original, segment: ".."))
-        _ -> filesystem_path_validate_segments(original, rest)
-      }
-  }
-}
-
-fn filesystem_path_starts_with_drive_letter(segments: List(String)) -> Bool {
-  case segments {
-    [first, ..] -> filesystem_path_is_drive_letter(first)
-    [] -> False
+  case list.find(segments, fn(s) { s == "." || s == ".." }) {
+    Ok(segment) -> Error(PathContainsDotSegment(path: original, segment:))
+    Error(Nil) -> Ok(Nil)
   }
 }
 
 fn filesystem_path_is_drive_letter(segment: String) -> Bool {
-  case segment {
-    "A:"
-    | "B:"
-    | "C:"
-    | "D:"
-    | "E:"
-    | "F:"
-    | "G:"
-    | "H:"
-    | "I:"
-    | "J:"
-    | "K:"
-    | "L:"
-    | "M:"
-    | "N:"
-    | "O:"
-    | "P:"
-    | "Q:"
-    | "R:"
-    | "S:"
-    | "T:"
-    | "U:"
-    | "V:"
-    | "W:"
-    | "X:"
-    | "Y:"
-    | "Z:" -> True
-    "a:"
-    | "b:"
-    | "c:"
-    | "d:"
-    | "e:"
-    | "f:"
-    | "g:"
-    | "h:"
-    | "i:"
-    | "j:"
-    | "k:"
-    | "l:"
-    | "m:"
-    | "n:"
-    | "o:"
-    | "p:"
-    | "q:"
-    | "r:"
-    | "s:"
-    | "t:"
-    | "u:"
-    | "v:"
-    | "w:"
-    | "x:"
-    | "y:"
-    | "z:" -> True
+  case string.to_graphemes(segment) {
+    [letter, ":"] ->
+      string.contains(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        letter,
+      )
     _ -> False
   }
 }
@@ -1388,16 +1069,17 @@ fn filesystem_path_build(
   unified: String,
   segments: List(String),
 ) -> NormalizedPath {
-  let joined = string.join(segments, "/")
-  let slash_prefix = string.starts_with(unified, "/")
-  let absolute =
-    slash_prefix || filesystem_path_starts_with_drive_letter(segments)
-  let value = case slash_prefix, joined {
-    True, "" -> "/"
-    True, _ -> "/" <> joined
-    False, _ -> joined
+  let rooted = string.starts_with(unified, "/")
+  let has_drive_letter = case segments {
+    [first, ..] -> filesystem_path_is_drive_letter(first)
+    [] -> False
   }
-  NormalizedPath(value: value, segments: segments, absolute: absolute)
+  let joined = string.join(segments, "/")
+  let value = case rooted {
+    True -> "/" <> joined
+    False -> joined
+  }
+  NormalizedPath(value:, segments:, absolute: rooted || has_drive_letter)
 }
 
 /// A filesystem create, content write, removal, rename, or mode change.
@@ -1446,7 +1128,7 @@ pub fn snapshot_empty() -> Snapshot {
 pub fn snapshot_from_entries(
   entries entries: List(Entry),
 ) -> Result(Snapshot, FilesystemError) {
-  filesystem_snapshot_insert_all(snapshot_empty(), entries)
+  list.try_fold(entries, snapshot_empty(), snapshot_add)
 }
 
 /// Add an entry to a snapshot, rejecting a path already present.
@@ -1478,10 +1160,7 @@ pub fn snapshot_get(
   snapshot snapshot: Snapshot,
   path path: NormalizedPath,
 ) -> Option(Entry) {
-  case dict.get(snapshot.by_path, path_to_string(path: path)) {
-    Ok(value) -> Some(value)
-    Error(Nil) -> None
-  }
+  filesystem_snapshot_lookup_by_key(snapshot, path.value)
 }
 
 /// Return the number of entries in the snapshot.
@@ -1507,24 +1186,7 @@ fn filesystem_snapshot_lookup_by_key(
   snapshot: Snapshot,
   key: String,
 ) -> Option(Entry) {
-  case dict.get(snapshot.by_path, key) {
-    Ok(value) -> Some(value)
-    Error(Nil) -> None
-  }
-}
-
-fn filesystem_snapshot_insert_all(
-  snapshot: Snapshot,
-  remaining: List(Entry),
-) -> Result(Snapshot, FilesystemError) {
-  case remaining {
-    [] -> Ok(snapshot)
-    [head, ..rest] ->
-      case snapshot_add(snapshot: snapshot, entry: head) {
-        Error(error) -> Error(error)
-        Ok(updated) -> filesystem_snapshot_insert_all(updated, rest)
-      }
-  }
+  dict.get(snapshot.by_path, key) |> option.from_result
 }
 
 /// A filesystem event with a nonempty operation set.
@@ -1561,20 +1223,12 @@ pub fn filesystem_event(
   ops ops: Set(Op),
   renamed_from from: Option(NormalizedPath),
 ) -> Result(WatchEvent, FilesystemError) {
-  case set.size(ops) == 0 {
-    True -> Error(EmptyOps)
-    False ->
-      case from {
-        None -> Ok(WatchEvent(path: path, ops: ops, renamed_from: None))
-        Some(_) ->
-          case set.contains(ops, Rename) {
-            False ->
-              Error(
-                RenamedFromWithoutRenameOp(path: path_to_string(path: path)),
-              )
-            True -> Ok(WatchEvent(path: path, ops: ops, renamed_from: from))
-          }
-      }
+  case set.is_empty(ops), from, set.contains(ops, Rename) {
+    True, _, _ -> Error(EmptyOps)
+    False, Some(_), False ->
+      Error(RenamedFromWithoutRenameOp(path: path_to_string(path: path)))
+    False, Some(_), True | False, None, _ ->
+      Ok(WatchEvent(path: path, ops: ops, renamed_from: from))
   }
 }
 
@@ -1634,57 +1288,6 @@ pub type DateTimeError {
   DateTimeYearOutOfRange(year: Int)
 }
 
-fn schedule_ast_try_datetime(
-  year year: Int,
-  month month: Int,
-  day day: Int,
-  hour hour: Int,
-  minute minute: Int,
-  second second: Int,
-) -> Result(DateTime, DateTimeError) {
-  case schedule_ast_is_valid_date_components(year, month, day) {
-    False -> Error(InvalidDate(year, month, day))
-    True ->
-      case schedule_ast_is_valid_time_components(hour, minute, second) {
-        False -> Error(InvalidTime(hour, minute, second, 0))
-        True -> {
-          use valid_month <- result.try(
-            calendar.month_from_int(month)
-            |> result.replace_error(InvalidDate(year, month, day)),
-          )
-          Ok(DateTime(
-            calendar.Date(year, valid_month, day),
-            civil_time(hour: hour, minute: minute, second: second),
-          ))
-        }
-      }
-  }
-}
-
-fn schedule_ast_is_valid_date_components(
-  year: Int,
-  month: Int,
-  day: Int,
-) -> Bool {
-  month >= 1
-  && month <= 12
-  && day >= 1
-  && day <= internal_gregorian_days_in_month(year, month)
-}
-
-fn schedule_ast_is_valid_time_components(
-  hour: Int,
-  minute: Int,
-  second: Int,
-) -> Bool {
-  hour >= 0
-  && hour <= 23
-  && minute >= 0
-  && minute <= 59
-  && second >= 0
-  && second <= 59
-}
-
 fn schedule_ast_to_string(datetime: DateTime) -> String {
   internal_digits_pad4(datetime.date.year)
   <> "-"
@@ -1728,35 +1331,30 @@ type CronPlan {
 }
 
 fn compile_cron(spec spec: Cron) -> CronPlan {
+  let day_of_week = case compile_cron_selector(spec.day_of_week, 0, 6) {
+    AnyCronValue(..) as any -> any
+    // Both 0 and 7 mean Sunday.
+    SelectedCronValues(values) ->
+      SelectedCronValues(sorted_unique(list.map(values, fn(day) { day % 7 })))
+  }
   CronPlan(
-    minute: cron_normalize_normalize_selector(spec.minute, 0, 59, False),
-    hour: cron_normalize_normalize_selector(spec.hour, 0, 23, False),
-    day_of_month: cron_normalize_normalize_selector(
-      spec.day_of_month,
-      1,
-      31,
-      False,
-    ),
-    month: cron_normalize_normalize_selector(spec.month, 1, 12, False),
-    day_of_week: cron_normalize_normalize_selector(spec.day_of_week, 0, 6, True),
+    minute: compile_cron_selector(spec.minute, 0, 59),
+    hour: compile_cron_selector(spec.hour, 0, 23),
+    day_of_month: compile_cron_selector(spec.day_of_month, 1, 31),
+    month: compile_cron_selector(spec.month, 1, 12),
+    day_of_week:,
   )
 }
 
-fn cron_normalize_normalize_selector(
+fn compile_cron_selector(
   selector: CronSelector,
   min: Int,
   max: Int,
-  normalize_day_of_week: Bool,
 ) -> CronSelection {
   case selector {
     CronAny -> AnyCronValue(min:, max:)
     CronValues(_) ->
-      SelectedCronValues(cron_validator_selector_values(
-        selector,
-        min,
-        max,
-        normalize_day_of_week: normalize_day_of_week,
-      ))
+      SelectedCronValues(cron_validator_selector_values(selector, min, max))
   }
 }
 
@@ -1810,208 +1408,137 @@ pub type CronValidationError {
 type CronAliases {
   NoCronAliases
   CronMonthAliases
-  CronValidatorDayAliases
+  CronDayAliases
 }
+
+type CronFieldRule {
+  CronFieldRule(field: CronField, min: Int, max: Int, aliases: CronAliases)
+}
+
+const cron_minute_rule = CronFieldRule(CronMinute, 0, 59, NoCronAliases)
+
+const cron_hour_rule = CronFieldRule(CronHour, 0, 23, NoCronAliases)
+
+const cron_day_of_month_rule =
+  CronFieldRule(CronDayOfMonth, 1, 31, NoCronAliases)
+
+const cron_month_rule = CronFieldRule(CronMonth, 1, 12, CronMonthAliases)
+
+const cron_day_of_week_rule = CronFieldRule(CronDayOfWeek, 0, 7, CronDayAliases)
 
 /// Validate raw cron fields and produce a reusable cron specification.
 ///
 /// Check minute, hour, day of month, month, and day of week in that order, then date constraints. Sunday accepts 0 or 7. Numbers are unsigned decimal digits. When both day fields are restricted, a match in either field is sufficient. Only a plain `*` is a wildcard for this rule, as in croniter: `*/2` restricts its field, while Vixie cron treats a field beginning with `*` as a wildcard. Preserve the distinction between a wildcard and an explicitly listed full range.
 pub fn cron_validate(raw raw: RawCron) -> Result(Cron, CronValidationError) {
-  {
-    use minute <- result.try(cron_validator_parse_selector(
-      CronMinute,
-      raw.minute,
-      0,
-      59,
-      NoCronAliases,
-    ))
-    use hour <- result.try(cron_validator_parse_selector(
-      CronHour,
-      raw.hour,
-      0,
-      23,
-      NoCronAliases,
-    ))
-    use day_of_month <- result.try(cron_validator_parse_selector(
-      CronDayOfMonth,
-      raw.day_of_month,
-      1,
-      31,
-      NoCronAliases,
-    ))
-    use month <- result.try(cron_validator_parse_selector(
-      CronMonth,
-      raw.month,
-      1,
-      12,
-      CronMonthAliases,
-    ))
-    use day_of_week <- result.try(cron_validator_parse_selector(
-      CronDayOfWeek,
-      raw.day_of_week,
-      0,
-      7,
-      CronValidatorDayAliases,
-    ))
-
-    let spec = Cron(minute:, hour:, day_of_month:, month:, day_of_week:)
-
-    case cron_validator_validate_semantics(spec) {
-      Ok(_) -> Ok(spec)
-      Error(error) -> Error(error)
-    }
-  }
-}
-
-fn cron_validator_from_selectors(
-  minute minute: CronSelector,
-  hour hour: CronSelector,
-  day_of_month day_of_month: CronSelector,
-  month month: CronSelector,
-  day_of_week day_of_week: CronSelector,
-) -> Result(Cron, CronValidationError) {
-  use minute <- result.try(cron_validator_check_selector(
-    CronMinute,
-    minute,
-    0,
-    59,
+  let parse = cron_validator_parse_selector
+  use minute <- result.try(parse(cron_minute_rule, raw.minute))
+  use hour <- result.try(parse(cron_hour_rule, raw.hour))
+  use day_of_month <- result.try(parse(cron_day_of_month_rule, raw.day_of_month))
+  use month <- result.try(parse(cron_month_rule, raw.month))
+  use day_of_week <- result.try(parse(cron_day_of_week_rule, raw.day_of_week))
+  cron_validator_validate_semantics(Cron(
+    minute:,
+    hour:,
+    day_of_month:,
+    month:,
+    day_of_week:,
   ))
-  use hour <- result.try(cron_validator_check_selector(CronHour, hour, 0, 23))
-  use day_of_month <- result.try(cron_validator_check_selector(
-    CronDayOfMonth,
-    day_of_month,
-    1,
-    31,
-  ))
-  use month <- result.try(cron_validator_check_selector(CronMonth, month, 1, 12))
-  use day_of_week <- result.try(cron_validator_check_selector(
-    CronDayOfWeek,
-    day_of_week,
-    0,
-    7,
-  ))
-  let spec = Cron(minute:, hour:, day_of_month:, month:, day_of_week:)
-  case cron_validator_validate_semantics(spec) {
-    Ok(_) -> Ok(spec)
-    Error(error) -> Error(error)
-  }
 }
 
 fn cron_validator_check_selector(
-  field: CronField,
+  rule: CronFieldRule,
   selector: CronSelector,
-  min: Int,
-  max: Int,
 ) -> Result(CronSelector, CronValidationError) {
   case selector {
     CronAny -> Ok(CronAny)
-    CronValues([]) -> Error(CronInvalidList(field: field, value: ""))
+    CronValues([]) -> Error(CronInvalidList(field: rule.field, value: ""))
     CronValues(items) ->
-      list.try_each(items, cron_validator_check_item(field, _, min, max))
+      list.try_each(items, cron_validator_check_item(rule, _))
       |> result.replace(selector)
   }
 }
 
 fn cron_validator_check_item(
-  field: CronField,
+  rule: CronFieldRule,
   item: CronItem,
-  min: Int,
-  max: Int,
 ) -> Result(Nil, CronValidationError) {
   case item {
     CronExact(value) ->
-      cron_validator_ensure_range(field, value, min, max) |> result.replace(Nil)
+      cron_validator_ensure_range(rule, value) |> result.replace(Nil)
     CronRange(start, end) ->
       cron_validator_check_bounds(
-        field,
+        rule,
         start,
         end,
-        min,
-        max,
         cron_validator_item_to_string(item),
       )
-    CronStep(base, step) ->
-      case cron_validator_step_in_bounds(step, min, max) {
-        False ->
-          Error(CronInvalidStep(
-            field: field,
-            value: cron_validator_item_to_string(item),
-          ))
-        True ->
-          case base {
-            CronStepAny -> Ok(Nil)
-            CronStepExact(value) ->
-              cron_validator_ensure_range(field, value, min, max)
-              |> result.replace(Nil)
-            CronStepRange(start, end) ->
-              cron_validator_check_bounds(
-                field,
-                start,
-                end,
-                min,
-                max,
-                cron_validator_step_base_to_string(base),
-              )
-          }
+    CronStep(base, step) -> {
+      use Nil <- result.try(cron_validator_check_step(
+        rule,
+        step,
+        cron_validator_item_to_string(item),
+      ))
+      case base {
+        CronStepAny -> Ok(Nil)
+        CronStepExact(value) ->
+          cron_validator_ensure_range(rule, value) |> result.replace(Nil)
+        CronStepRange(start, end) ->
+          cron_validator_check_bounds(
+            rule,
+            start,
+            end,
+            cron_validator_step_base_to_string(base),
+          )
       }
+    }
   }
 }
 
 fn cron_validator_check_bounds(
-  field: CronField,
+  rule: CronFieldRule,
   start: Int,
   end: Int,
-  min: Int,
-  max: Int,
   text: String,
 ) -> Result(Nil, CronValidationError) {
-  use _ <- result.try(cron_validator_ensure_range(field, start, min, max))
-  use _ <- result.try(cron_validator_ensure_range(field, end, min, max))
+  use _ <- result.try(cron_validator_ensure_range(rule, start))
+  use _ <- result.try(cron_validator_ensure_range(rule, end))
   case start <= end {
     True -> Ok(Nil)
-    False -> Error(CronInvalidRange(field: field, value: text))
+    False -> Error(CronInvalidRange(field: rule.field, value: text))
   }
 }
 
-fn cron_validator_step_in_bounds(step: Int, min: Int, max: Int) -> Bool {
-  step > 0 && step <= max - min + 1
+fn cron_validator_check_step(
+  rule: CronFieldRule,
+  step: Int,
+  text: String,
+) -> Result(Nil, CronValidationError) {
+  case step > 0 && step <= rule.max - rule.min + 1 {
+    True -> Ok(Nil)
+    False -> Error(CronInvalidStep(field: rule.field, value: text))
+  }
 }
 
 /// Render the specification as a canonical five-field cron expression.
 pub fn cron_to_string(spec spec: Cron) -> String {
-  string.join(
-    [
-      cron_validator_selector_to_string(spec.minute),
-      cron_validator_selector_to_string(spec.hour),
-      cron_validator_selector_to_string(spec.day_of_month),
-      cron_validator_selector_to_string(spec.month),
-      cron_validator_selector_to_string(spec.day_of_week),
-    ],
-    with: " ",
-  )
+  [spec.minute, spec.hour, spec.day_of_month, spec.month, spec.day_of_week]
+  |> list.map(cron_validator_selector_to_string)
+  |> string.join(with: " ")
 }
 
 fn cron_validator_validate_semantics(
   spec: Cron,
-) -> Result(Nil, CronValidationError) {
-  case cron_validator_day_of_week_is_any(spec.day_of_week) {
-    False -> Ok(Nil)
-    True ->
-      case cron_validator_schedule_possible(spec.day_of_month, spec.month) {
-        True -> Ok(Nil)
-        False ->
-          Error(CronImpossibleDate(
-            day_of_month: cron_validator_selector_to_string(spec.day_of_month),
-            month: cron_validator_selector_to_string(spec.month),
-          ))
-      }
-  }
-}
-
-fn cron_validator_day_of_week_is_any(selector: CronSelector) -> Bool {
-  case selector {
-    CronAny -> True
-    CronValues(_) -> False
+) -> Result(Cron, CronValidationError) {
+  case
+    spec.day_of_week != CronAny
+    || cron_validator_schedule_possible(spec.day_of_month, spec.month)
+  {
+    True -> Ok(spec)
+    False ->
+      Error(CronImpossibleDate(
+        day_of_month: cron_validator_selector_to_string(spec.day_of_month),
+        month: cron_validator_selector_to_string(spec.month),
+      ))
   }
 }
 
@@ -2019,195 +1546,122 @@ fn cron_validator_schedule_possible(
   day_of_month: CronSelector,
   month: CronSelector,
 ) -> Bool {
-  let months =
-    cron_validator_selector_values(month, 1, 12, normalize_day_of_week: False)
-  let days =
-    cron_validator_selector_values(
-      day_of_month,
-      1,
-      31,
-      normalize_day_of_week: False,
-    )
-
-  list.any(months, fn(month) {
-    let maximum = internal_gregorian_days_in_month(2024, month)
+  let days = cron_validator_selector_values(day_of_month, 1, 31)
+  cron_validator_selector_values(month, 1, 12)
+  |> list.any(fn(month) {
+    let maximum = internal_gregorian_longest_month(month)
     list.any(days, fn(day) { day <= maximum })
-    || list.any(days, fn(day) {
-      internal_gregorian_days_in_month(2025, month) >= day
-    })
   })
 }
 
 fn cron_validator_parse_selector(
-  field: CronField,
+  rule: CronFieldRule,
   value: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
 ) -> Result(CronSelector, CronValidationError) {
   case value {
     "*" -> Ok(CronAny)
-    _ ->
-      case list.any(string.split(value, on: ","), string.is_empty) {
-        True -> Error(CronInvalidList(field: field, value: value))
-        False ->
-          cron_validator_parse_items(
-            string.split(value, on: ","),
-            field,
-            min,
-            max,
-            aliases,
-            [],
-          )
-      }
+    _ -> {
+      use parts <- result.try(
+        split_nonempty(value, on: ",")
+        |> result.replace_error(CronInvalidList(field: rule.field, value: value)),
+      )
+      list.try_map(parts, cron_validator_parse_item(rule, _))
+      |> result.map(CronValues)
+    }
   }
 }
 
-fn cron_validator_parse_items(
-  parts: List(String),
-  field: CronField,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
-  acc: List(CronItem),
-) -> Result(CronSelector, CronValidationError) {
-  case parts {
-    [] -> Ok(CronValues(list.reverse(acc)))
-    [part, ..rest] ->
-      case cron_validator_parse_item(field, part, min, max, aliases) {
-        Ok(item) ->
-          cron_validator_parse_items(rest, field, min, max, aliases, [
-            item,
-            ..acc
-          ])
-        Error(error) -> Error(error)
-      }
+// Split the text, rejecting empty parts.
+fn split_nonempty(
+  text: String,
+  on separator: String,
+) -> Result(List(String), Nil) {
+  let parts = string.split(text, on: separator)
+  case list.contains(parts, "") {
+    True -> Error(Nil)
+    False -> Ok(parts)
   }
 }
 
 fn cron_validator_parse_item(
-  field: CronField,
+  rule: CronFieldRule,
   part: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
-) -> Result(CronItem, CronValidationError) {
-  case string.contains(part, contain: "/") {
-    True -> cron_validator_parse_step(field, part, min, max, aliases)
-    False ->
-      case string.contains(part, contain: "-") {
-        True -> cron_validator_parse_range(field, part, min, max, aliases)
-        False ->
-          case cron_validator_parse_value(field, part, min, max, aliases) {
-            Ok(value) -> Ok(CronExact(value))
-            Error(error) -> Error(error)
-          }
-      }
-  }
-}
-
-fn cron_validator_parse_step(
-  field: CronField,
-  part: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
 ) -> Result(CronItem, CronValidationError) {
   case string.split(part, on: "/") {
+    [_] -> {
+      use base <- result.map(cron_validator_parse_base(rule, part))
+      case base {
+        #(start, Some(end)) -> CronRange(start, end)
+        #(value, None) -> CronExact(value)
+      }
+    }
     [base, step_text] if base != "" && step_text != "" -> {
       use step <- result.try(
         parse_digits(step_text)
-        |> result.replace_error(CronInvalidStep(field, part)),
+        |> result.replace_error(CronInvalidStep(rule.field, part)),
       )
-      case cron_validator_step_in_bounds(step, min, max) {
-        False -> Error(CronInvalidStep(field, part))
-        True ->
-          cron_validator_parse_step_base(field, base, min, max, aliases)
-          |> result.map(CronStep(_, step))
-      }
+      use Nil <- result.try(cron_validator_check_step(rule, step, part))
+      cron_validator_parse_step_base(rule, base)
+      |> result.map(CronStep(_, step))
     }
-    _ -> Error(CronInvalidStep(field, part))
+    _ -> Error(CronInvalidStep(rule.field, part))
   }
 }
 
 fn cron_validator_parse_step_base(
-  field: CronField,
-  base: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
+  rule: CronFieldRule,
+  text: String,
 ) -> Result(CronStepBase, CronValidationError) {
-  case base {
+  case text {
     "*" -> Ok(CronStepAny)
-    _ ->
-      case string.contains(base, "-") {
-        True -> cron_parse_step_range(field, base, min, max, aliases)
-        False ->
-          cron_validator_parse_value(field, base, min, max, aliases)
-          |> result.map(CronStepExact)
+    _ -> {
+      use base <- result.map(cron_validator_parse_base(rule, text))
+      case base {
+        #(start, Some(end)) -> CronStepRange(start, end)
+        #(value, None) -> CronStepExact(value)
       }
+    }
   }
 }
 
-fn cron_validator_parse_range(
-  field: CronField,
-  part: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
-) -> Result(CronItem, CronValidationError) {
-  case string.split(part, on: "-") {
-    [start_text, end_text] ->
-      case start_text == "" || end_text == "" {
-        True -> Error(CronInvalidRange(field: field, value: part))
-        False -> {
-          use start <- result.try(cron_validator_parse_value(
-            field,
-            start_text,
-            min,
-            max,
-            aliases,
-          ))
-          use end <- result.try(cron_validator_parse_value(
-            field,
-            end_text,
-            min,
-            max,
-            aliases,
-          ))
-          case start <= end {
-            True -> Ok(CronRange(start, end))
-            False -> Error(CronInvalidRange(field: field, value: part))
-          }
-        }
+// Parse a single value, or the start and end of an inclusive range.
+fn cron_validator_parse_base(
+  rule: CronFieldRule,
+  text: String,
+) -> Result(#(Int, Option(Int)), CronValidationError) {
+  case string.split(text, on: "-") {
+    [_] -> {
+      use value <- result.map(cron_validator_parse_value(rule, text))
+      #(value, None)
+    }
+    [start_text, end_text] if start_text != "" && end_text != "" -> {
+      use start <- result.try(cron_validator_parse_value(rule, start_text))
+      use end <- result.try(cron_validator_parse_value(rule, end_text))
+      case start <= end {
+        True -> Ok(#(start, Some(end)))
+        False -> Error(CronInvalidRange(field: rule.field, value: text))
       }
-    _ -> Error(CronInvalidRange(field: field, value: part))
+    }
+    _ -> Error(CronInvalidRange(field: rule.field, value: text))
   }
 }
 
 fn cron_validator_parse_value(
-  field: CronField,
+  rule: CronFieldRule,
   value: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
 ) -> Result(Int, CronValidationError) {
-  case parse_digits(value) {
-    Ok(number) -> cron_validator_ensure_range(field, number, min, max)
+  let parsed =
+    parse_digits(value)
+    |> result.lazy_or(fn() { cron_validator_parse_alias(value, rule.aliases) })
+  case parsed {
+    Ok(number) -> cron_validator_ensure_range(rule, number)
     Error(Nil) ->
-      case cron_validator_parse_alias(field, value, aliases) {
-        Ok(number) -> cron_validator_ensure_range(field, number, min, max)
-        Error(Nil) ->
-          case cron_validator_has_reserved_quartz_syntax(value) {
-            True -> Error(CronUnsupportedSyntax(field: field, value: value))
-            False ->
-              case aliases {
-                NoCronAliases ->
-                  Error(CronInvalidNumber(field: field, value: value))
-                CronMonthAliases | CronValidatorDayAliases ->
-                  Error(CronInvalidAlias(field: field, value: value))
-              }
-          }
+      case cron_validator_has_reserved_quartz_syntax(value), rule.aliases {
+        True, _ -> Error(CronUnsupportedSyntax(field: rule.field, value: value))
+        False, NoCronAliases ->
+          Error(CronInvalidNumber(field: rule.field, value: value))
+        False, CronMonthAliases | False, CronDayAliases ->
+          Error(CronInvalidAlias(field: rule.field, value: value))
       }
   }
 }
@@ -2221,20 +1675,16 @@ fn cron_validator_has_reserved_quartz_syntax(value: String) -> Bool {
 }
 
 fn cron_validator_ensure_range(
-  field: CronField,
+  rule: CronFieldRule,
   number: Int,
-  min: Int,
-  max: Int,
 ) -> Result(Int, CronValidationError) {
-  case number < min || number > max {
-    True ->
-      Error(CronOutOfRange(field: field, min: min, max: max, actual: number))
+  case number < rule.min || number > rule.max {
+    True -> Error(CronOutOfRange(rule.field, rule.min, rule.max, number))
     False -> Ok(number)
   }
 }
 
 fn cron_validator_parse_alias(
-  _field: CronField,
   value: String,
   aliases: CronAliases,
 ) -> Result(Int, Nil) {
@@ -2258,7 +1708,7 @@ fn cron_validator_parse_alias(
         "DEC" -> Ok(12)
         _ -> Error(Nil)
       }
-    CronValidatorDayAliases ->
+    CronDayAliases ->
       case upper {
         "SUN" -> Ok(0)
         "MON" -> Ok(1)
@@ -2276,34 +1726,24 @@ fn cron_validator_selector_values(
   selector: CronSelector,
   min: Int,
   max: Int,
-  normalize_day_of_week normalize_day_of_week: Bool,
 ) -> List(Int) {
-  let values = case selector {
-    CronAny -> cron_validator_inclusive_range(min, max)
+  case selector {
+    CronAny -> int_range(min, max)
     CronValues(items) ->
       items
-      |> list.flat_map(fn(item) { cron_validator_item_values(item, min, max) })
+      |> list.flat_map(cron_validator_item_values(_, min, max))
+      |> sorted_unique
   }
+}
 
-  case normalize_day_of_week {
-    True ->
-      values
-      |> list.map(fn(value) {
-        case value == 7 {
-          True -> 0
-          False -> value
-        }
-      })
-      |> list.sort(by: int.compare)
-      |> list.unique
-    False -> list.unique(list.sort(values, by: int.compare))
-  }
+fn sorted_unique(values: List(Int)) -> List(Int) {
+  values |> list.sort(by: int.compare) |> list.unique
 }
 
 fn cron_validator_item_values(item: CronItem, min: Int, max: Int) -> List(Int) {
   case item {
     CronExact(value) -> [value]
-    CronRange(start, end) -> cron_validator_inclusive_range(start, end)
+    CronRange(start, end) -> int_range(start, end)
     CronStep(base, step) ->
       case base {
         CronStepAny -> cron_validator_stepped_values(min, max, step)
@@ -2325,11 +1765,8 @@ fn cron_validator_stepped_values(
   }
 }
 
-fn cron_validator_inclusive_range(start: Int, stop: Int) -> List(Int) {
-  case start > stop {
-    True -> []
-    False -> [start, ..cron_validator_inclusive_range(start + 1, stop)]
-  }
+fn int_range(start: Int, stop: Int) -> List(Int) {
+  cron_validator_stepped_values(start, stop, 1)
 }
 
 fn cron_validator_selector_to_string(selector: CronSelector) -> String {
@@ -2397,46 +1834,11 @@ fn cron_parser_parse_nickname(
   value: String,
 ) -> Result(RawCron, CronParseError) {
   case string.lowercase(value) {
-    "@yearly" | "@annually" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "0",
-        day_of_month: "1",
-        month: "1",
-        day_of_week: "*",
-      ))
-    "@monthly" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "0",
-        day_of_month: "1",
-        month: "*",
-        day_of_week: "*",
-      ))
-    "@weekly" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "0",
-        day_of_month: "*",
-        month: "*",
-        day_of_week: "0",
-      ))
-    "@daily" | "@midnight" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "0",
-        day_of_month: "*",
-        month: "*",
-        day_of_week: "*",
-      ))
-    "@hourly" ->
-      Ok(RawCron(
-        minute: "0",
-        hour: "*",
-        day_of_month: "*",
-        month: "*",
-        day_of_week: "*",
-      ))
+    "@yearly" | "@annually" -> Ok(RawCron("0", "0", "1", "1", "*"))
+    "@monthly" -> Ok(RawCron("0", "0", "1", "*", "*"))
+    "@weekly" -> Ok(RawCron("0", "0", "*", "*", "0"))
+    "@daily" | "@midnight" -> Ok(RawCron("0", "0", "*", "*", "*"))
+    "@hourly" -> Ok(RawCron("0", "*", "*", "*", "*"))
     "@reboot" -> Error(CronParseRebootNotSupported(value: value))
     _ -> Error(CronParseUnsupportedSyntax(field: CronExpression, value: value))
   }
@@ -2481,58 +1883,19 @@ fn cron_parser_is_whitespace(grapheme: String) -> Bool {
 }
 
 fn cron_evaluator_matches(plan plan: CronPlan, at at: DateTime) -> Bool {
-  let minute_match =
-    cron_evaluator_int_set_contains(plan.minute, at.time.minutes)
-  let hour_match = cron_evaluator_int_set_contains(plan.hour, at.time.hours)
-  let month_match =
-    cron_evaluator_int_set_contains(
-      plan.month,
-      calendar.month_to_int(at.date.month),
-    )
-  let day_of_month_match =
-    cron_evaluator_int_set_contains(plan.day_of_month, at.date.day)
-  let day_of_week_match =
-    cron_evaluator_int_set_contains(
-      plan.day_of_week,
-      internal_calendar_day_of_week_number(at),
-    )
-
   // UNIX cron is minute-granular per POSIX — the five fields are minute /
   // hour / day-of-month / month / day-of-week with no second field. Any
   // instant within a matching minute is a firing, regardless of seconds.
-  minute_match
-  && hour_match
-  && month_match
-  && cron_evaluator_matches_day(plan, day_of_month_match, day_of_week_match)
+  cron_evaluator_int_set_contains(plan.minute, at.time.minutes)
+  && cron_evaluator_int_set_contains(plan.hour, at.time.hours)
+  && cron_month_matches(plan, at.date)
+  && cron_day_matches(plan, at.date)
 }
 
 fn cron_evaluator_int_set_contains(int_set: CronSelection, value: Int) -> Bool {
   case int_set {
     AnyCronValue(min:, max:) -> value >= min && value <= max
-    SelectedCronValues(values) -> list.any(values, fn(item) { item == value })
-  }
-}
-
-fn cron_evaluator_matches_day(
-  plan: CronPlan,
-  day_of_month_match: Bool,
-  day_of_week_match: Bool,
-) -> Bool {
-  let dom_any = cron_evaluator_is_any(plan.day_of_month)
-  let dow_any = cron_evaluator_is_any(plan.day_of_week)
-
-  case dom_any, dow_any {
-    True, True -> True
-    True, False -> day_of_week_match
-    False, True -> day_of_month_match
-    False, False -> day_of_month_match || day_of_week_match
-  }
-}
-
-fn cron_evaluator_is_any(int_set: CronSelection) -> Bool {
-  case int_set {
-    AnyCronValue(_, _) -> True
-    SelectedCronValues(_) -> False
+    SelectedCronValues(values) -> list.contains(values, value)
   }
 }
 
@@ -2567,15 +1930,6 @@ pub type Metadata {
   )
 }
 
-fn event_metadata_empty() -> Metadata {
-  Metadata(
-    correlation_id: None,
-    causation_id: None,
-    trace_id: None,
-    attributes: dict.new(),
-  )
-}
-
 /// An event producer classification, including a caller-named custom source.
 pub type SourceKind {
   ScheduleSource
@@ -2592,10 +1946,6 @@ pub type SourceKind {
 /// An event producer's kind, identifier, and optional display name.
 pub type Source {
   Source(kind: SourceKind, id: String, name: Option(String))
-}
-
-fn event_source_new(kind kind: SourceKind, id id: String) -> Source {
-  Source(kind: kind, id: id, name: None)
 }
 
 /// Return the stable source label.
@@ -2615,20 +1965,12 @@ pub fn source_kind_to_string(kind: SourceKind) -> String {
   }
 }
 
-fn internal_gregorian_is_leap_year(year: Int) -> Bool {
-  let by_4 = internal_gregorian_modulo(year, 4)
-  let by_100 = internal_gregorian_modulo(year, 100)
-  let by_400 = internal_gregorian_modulo(year, 400)
-
-  by_400 == 0 || { by_4 == 0 && by_100 != 0 }
-}
-
 fn internal_gregorian_days_in_month(year: Int, month: Int) -> Int {
   case month {
     1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
     4 | 6 | 9 | 11 -> 30
     2 ->
-      case internal_gregorian_is_leap_year(year) {
+      case calendar.is_leap_year(year) {
         True -> 29
         False -> 28
       }
@@ -2636,8 +1978,8 @@ fn internal_gregorian_days_in_month(year: Int, month: Int) -> Int {
   }
 }
 
-fn internal_gregorian_modulo(dividend: Int, divisor: Int) -> Int {
-  int.modulo(dividend, by: divisor) |> result.unwrap(0)
+fn internal_gregorian_longest_month(month: Int) -> Int {
+  internal_gregorian_days_in_month(2024, month)
 }
 
 fn internal_digits_pad2(value: Int) -> String {
@@ -2649,6 +1991,12 @@ fn internal_digits_pad4(value: Int) -> String {
     True -> "-" <> internal_digits_pad4(0 - value)
     False -> string.pad_start(int.to_string(value), to: 4, with: "0")
   }
+}
+
+fn internal_digits_time(time: calendar.TimeOfDay) -> String {
+  internal_digits_pad2(time.hours)
+  <> internal_digits_pad2(time.minutes)
+  <> internal_digits_pad2(time.seconds)
 }
 
 fn internal_calendar_compare(left: DateTime, right: DateTime) -> Order {
@@ -2668,38 +2016,11 @@ fn internal_calendar_less_than(left: DateTime, right: DateTime) -> Bool {
 }
 
 fn internal_calendar_less_or_equal(left: DateTime, right: DateTime) -> Bool {
-  case internal_calendar_compare(left, right) {
-    Lt -> True
-    Eq -> True
-    Gt -> False
-  }
-}
-
-fn internal_calendar_greater_than(left: DateTime, right: DateTime) -> Bool {
-  internal_calendar_compare(left, right) == Gt
-}
-
-fn internal_calendar_greater_or_equal(left: DateTime, right: DateTime) -> Bool {
-  case internal_calendar_compare(left, right) {
-    Gt -> True
-    Eq -> True
-    Lt -> False
-  }
+  internal_calendar_compare(left, right) != Gt
 }
 
 fn internal_calendar_equals(left: DateTime, right: DateTime) -> Bool {
   internal_calendar_compare(left, right) == Eq
-}
-
-fn internal_calendar_is_valid_date(date: calendar.Date) -> Bool {
-  calendar.month_to_int(date.month) >= 1
-  && calendar.month_to_int(date.month) <= 12
-  && date.day >= 1
-  && date.day
-  <= internal_gregorian_days_in_month(
-    date.year,
-    calendar.month_to_int(date.month),
-  )
 }
 
 fn internal_calendar_is_valid_time(time: calendar.TimeOfDay) -> Bool {
@@ -2707,19 +2028,18 @@ fn internal_calendar_is_valid_time(time: calendar.TimeOfDay) -> Bool {
 }
 
 fn internal_calendar_is_valid_datetime(datetime: DateTime) -> Bool {
-  internal_calendar_is_valid_date(datetime.date)
+  calendar.is_valid_date(datetime.date)
   && internal_calendar_is_valid_time(datetime.time)
 }
 
-fn internal_calendar_weekday(datetime: DateTime) -> calendar.DayOfWeek {
-  let date = datetime.date
+fn internal_calendar_weekday(date: calendar.Date) -> calendar.DayOfWeek {
   calendar.day_of_week(
     calendar.Date(..date, year: civil_divmod(date.year, 400).1),
   )
 }
 
-fn internal_calendar_day_of_week_number(datetime: DateTime) -> Int {
-  case internal_calendar_weekday(datetime) {
+fn internal_calendar_day_of_week_number(date: calendar.Date) -> Int {
+  case internal_calendar_weekday(date) {
     calendar.Sunday -> 0
     calendar.Monday -> 1
     calendar.Tuesday -> 2
@@ -2847,13 +2167,7 @@ fn recurrence_count_from_anchor(
   let eras = target.era - anchor.era
   case plan.fixed_step {
     Some(step) if eras < 700_000 && eras > -700_000 -> {
-      let distance =
-        eras
-        * 12_622_780_800
-        + { target.day - anchor.day }
-        * 86_400
-        + target.second
-        - anchor.second
+      let distance = civil_seconds_between(anchor, target)
       let count = case distance < 0, exclusive {
         True, _ -> 0
         False, False -> { distance + step - 1 } / step
@@ -2878,7 +2192,7 @@ fn rrule_normalize_default_by_hour(
   anchor: DateTime,
 ) -> List(Int) {
   case frequency {
-    Secondly | Minutely | Hourly -> rrule_normalize_range_inclusive(0, 23)
+    Secondly | Minutely | Hourly -> int_range(0, 23)
     Daily | Weekly | Monthly | Yearly -> [
       anchor.time.hours,
     ]
@@ -2890,7 +2204,7 @@ fn rrule_normalize_default_by_minute(
   anchor: DateTime,
 ) -> List(Int) {
   case frequency {
-    Secondly | Minutely -> rrule_normalize_range_inclusive(0, 59)
+    Secondly | Minutely -> int_range(0, 59)
     Hourly | Daily | Weekly | Monthly | Yearly -> [anchor.time.minutes]
   }
 }
@@ -2900,25 +2214,10 @@ fn rrule_normalize_default_seconds(
   anchor: DateTime,
 ) -> List(Int) {
   case frequency {
-    Secondly -> rrule_normalize_range_inclusive(0, 59)
+    Secondly -> int_range(0, 59)
     Minutely | Hourly | Daily | Weekly | Monthly | Yearly -> [
       anchor.time.seconds,
     ]
-  }
-}
-
-fn rrule_normalize_range_inclusive(from: Int, to: Int) -> List(Int) {
-  rrule_normalize_range_loop(to, from, [])
-}
-
-fn rrule_normalize_range_loop(
-  current: Int,
-  from: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case current < from {
-    True -> acc
-    False -> rrule_normalize_range_loop(current - 1, from, [current, ..acc])
   }
 }
 
@@ -2930,7 +2229,7 @@ fn rrule_normalize_default_by_day(
     Some(values) -> Some(values)
     None ->
       case spec.frequency {
-        Weekly -> Some([EveryWeekday(internal_calendar_weekday(anchor))])
+        Weekly -> Some([EveryWeekday(internal_calendar_weekday(anchor.date))])
         Secondly | Minutely | Hourly | Daily | Monthly | Yearly -> None
       }
   }
@@ -3073,64 +2372,24 @@ type PartialRecurrenceRule {
 pub fn rrule_validate(
   raw raw: RawRRule,
 ) -> Result(RecurrenceRule, RruleValidationError) {
-  rrule_validator_collect(raw.parts, rrule_validator_empty_partial_rule())
-}
-
-fn rrule_validator_from_parts(
-  frequency frequency: Frequency,
-  interval interval: Int,
-  end_condition end_condition: EndCondition,
-  by_day by_day: Option(List(WeekdaySpecifier)),
-  by_month by_month: Option(List(Int)),
-  by_month_day by_month_day: Option(List(Int)),
-  by_hour by_hour: Option(List(Int)),
-  by_minute by_minute: Option(List(Int)),
-) -> Result(RecurrenceRule, RruleValidationError) {
-  use _ <- result.try(case interval > 0 {
-    True -> Ok(Nil)
-    False -> Error(RruleMustBePositive(part: IntervalPart, actual: interval))
-  })
-  use _ <- result.try(rrule_validate_integer(IntervalPart, interval))
-  use _ <- result.try(rrule_validator_check_end_condition(end_condition))
-  use by_day <- result.try(rrule_validator_check_weekday_list(by_day))
-  use by_month <- result.try(rrule_validator_check_int_list(
-    ByMonthPart,
-    by_month,
-    1,
-    12,
-    False,
+  use partial <- result.try(list.try_fold(
+    raw.parts,
+    rrule_validator_empty_partial_rule(),
+    rrule_validator_apply_part,
   ))
-  use by_month_day <- result.try(rrule_validator_check_int_list(
-    ByMonthDayPart,
-    by_month_day,
-    -31,
-    31,
-    True,
+  use frequency <- result.try(option.to_result(
+    partial.frequency,
+    RruleMissingPart(part: FreqPart),
   ))
-  use by_hour <- result.try(rrule_validator_check_int_list(
-    ByHourPart,
-    by_hour,
-    0,
-    23,
-    False,
-  ))
-  use by_minute <- result.try(rrule_validator_check_int_list(
-    ByMinutePart,
-    by_minute,
-    0,
-    59,
-    False,
-  ))
-  rrule_validator_finalize(PartialRecurrenceRule(
-    frequency: Some(frequency),
-    interval: Some(interval),
-    end_condition:,
-    by_day:,
-    by_month:,
-    by_month_day:,
-    by_hour:,
-    by_minute:,
-    week_start_seen: False,
+  rrule_validator_validate_semantics(RecurrenceRule(
+    frequency:,
+    interval: option.unwrap(partial.interval, 1),
+    end_condition: partial.end_condition,
+    by_day: partial.by_day,
+    by_month: partial.by_month,
+    by_month_day: partial.by_month_day,
+    by_hour: partial.by_hour,
+    by_minute: partial.by_minute,
   ))
 }
 
@@ -3139,26 +2398,22 @@ fn rrule_validator_check_end_condition(
 ) -> Result(Nil, RruleValidationError) {
   case end_condition {
     Forever -> Ok(Nil)
-    Count(count) ->
-      case count > 0 {
-        True -> rrule_validate_integer(CountPart, count)
-        False -> Error(RruleMustBePositive(part: CountPart, actual: count))
-      }
+    Count(count) -> rrule_validator_check_positive(CountPart, count)
     Until(until) -> {
       // Same rule as for parsed text: UNTIL must be a real date with a
       // four-digit year.
       let #(date, time_ok) = case until {
         UntilDate(date) -> #(date, True)
-        UntilDateTime(datetime) -> #(
-          datetime.date,
-          internal_calendar_is_valid_datetime(datetime),
+        UntilDateTime(DateTime(date:, time:)) -> #(
+          date,
+          internal_calendar_is_valid_time(time),
         )
       }
       case
         time_ok
         && date.year >= 0
         && date.year <= 9999
-        && internal_calendar_is_valid_date(date)
+        && calendar.is_valid_date(date)
       {
         True -> Ok(Nil)
         False ->
@@ -3169,6 +2424,17 @@ fn rrule_validator_check_end_condition(
           )
       }
     }
+  }
+}
+
+fn rrule_validator_check_positive(
+  part: RulePart,
+  value: Int,
+) -> Result(Nil, RruleValidationError) {
+  case value > 0, civil_integer_is_exact(value) {
+    False, _ -> Error(RruleMustBePositive(part: part, actual: value))
+    True, False -> Error(RruleIntegerOutOfRange(part, value))
+    True, True -> Ok(Nil)
   }
 }
 
@@ -3214,7 +2480,7 @@ fn rrule_validator_check_int_list(
           reject_zero,
         )
       })
-      |> result.replace(Some(list.unique(list.sort(items, by: int.compare))))
+      |> result.replace(Some(sorted_unique(items)))
   }
 }
 
@@ -3239,28 +2505,41 @@ fn rrule_validator_check_int(
 
 /// Render the validated rule as a canonical RRULE string.
 pub fn rrule_to_string(spec spec: RecurrenceRule) -> String {
-  let parts = ["FREQ=" <> rrule_validator_frequency_to_string(spec.frequency)]
-
-  let parts = case spec.end_condition {
-    Forever -> parts
-    Count(count) -> list.append(parts, ["COUNT=" <> int.to_string(count)])
-    Until(until) ->
-      list.append(parts, ["UNTIL=" <> rrule_validator_until_to_string(until)])
+  let end_condition = case spec.end_condition {
+    Forever -> None
+    Count(count) -> Some("COUNT=" <> int.to_string(count))
+    Until(until) -> Some("UNTIL=" <> rrule_validator_until_to_string(until))
   }
-
-  let parts = case spec.interval == 1 {
-    True -> parts
-    False -> list.append(parts, ["INTERVAL=" <> int.to_string(spec.interval)])
+  let interval = case spec.interval {
+    1 -> None
+    interval -> Some("INTERVAL=" <> int.to_string(interval))
   }
+  let part = rrule_validator_list_part
+  [
+    Some("FREQ=" <> rrule_validator_frequency_to_string(spec.frequency)),
+    end_condition,
+    interval,
+    rrule_validator_list_part(
+      "BYDAY",
+      spec.by_day,
+      rrule_validator_weekday_specifier_to_string,
+    ),
+    part("BYMONTH", spec.by_month, int.to_string),
+    part("BYMONTHDAY", spec.by_month_day, int.to_string),
+    part("BYHOUR", spec.by_hour, int.to_string),
+    part("BYMINUTE", spec.by_minute, int.to_string),
+  ]
+  |> option.values
+  |> string.join(with: ";")
+}
 
-  let parts = rrule_validator_append_weekday_part(parts, spec.by_day)
-  let parts = rrule_validator_append_int_part(parts, "BYMONTH", spec.by_month)
-  let parts =
-    rrule_validator_append_int_part(parts, "BYMONTHDAY", spec.by_month_day)
-  let parts = rrule_validator_append_int_part(parts, "BYHOUR", spec.by_hour)
-  let parts = rrule_validator_append_int_part(parts, "BYMINUTE", spec.by_minute)
-
-  string.join(parts, with: ";")
+fn rrule_validator_list_part(
+  name: String,
+  values: Option(List(a)),
+  to_string: fn(a) -> String,
+) -> Option(String) {
+  use values <- option.map(values)
+  name <> "=" <> string.join(list.map(values, to_string), with: ",")
 }
 
 fn rrule_validator_empty_partial_rule() -> PartialRecurrenceRule {
@@ -3277,25 +2556,11 @@ fn rrule_validator_empty_partial_rule() -> PartialRecurrenceRule {
   )
 }
 
-fn rrule_validator_collect(
-  parts: List(RawRulePart),
-  partial: PartialRecurrenceRule,
-) -> Result(RecurrenceRule, RruleValidationError) {
-  case parts {
-    [] -> rrule_validator_finalize(partial)
-    [RawRulePart(name:, value:), ..rest] ->
-      case rrule_validator_apply_part(name, value, partial) {
-        Ok(next) -> rrule_validator_collect(rest, next)
-        Error(error) -> Error(error)
-      }
-  }
-}
-
 fn rrule_validator_apply_part(
-  name: String,
-  value: String,
   partial: PartialRecurrenceRule,
+  part: RawRulePart,
 ) -> Result(PartialRecurrenceRule, RruleValidationError) {
+  let RawRulePart(name:, value:) = part
   case name {
     "FREQ" ->
       rrule_validator_set_optional(
@@ -3311,36 +2576,17 @@ fn rrule_validator_apply_part(
         IntervalPart,
         fn(updated) { PartialRecurrenceRule(..partial, interval: updated) },
       )
-    "COUNT" ->
-      case rrule_validator_parse_positive_int(CountPart, value) {
-        Error(error) -> Error(error)
-        Ok(count) ->
-          case partial.end_condition {
-            Forever ->
-              Ok(PartialRecurrenceRule(..partial, end_condition: Count(count)))
-            Count(_) -> Error(RruleDuplicatePart(part: CountPart))
-            Until(_) ->
-              Error(RruleMutuallyExclusiveParts(
-                left: CountPart,
-                right: UntilPart,
-              ))
-          }
-      }
-    "UNTIL" ->
-      case rrule_validator_parse_until(value) {
-        Error(error) -> Error(error)
-        Ok(until) ->
-          case partial.end_condition {
-            Forever ->
-              Ok(PartialRecurrenceRule(..partial, end_condition: Until(until)))
-            Count(_) ->
-              Error(RruleMutuallyExclusiveParts(
-                left: CountPart,
-                right: UntilPart,
-              ))
-            Until(_) -> Error(RruleDuplicatePart(part: UntilPart))
-          }
-      }
+    "COUNT" -> {
+      use count <- result.try(rrule_validator_parse_positive_int(
+        CountPart,
+        value,
+      ))
+      rrule_validator_set_end_condition(partial, Count(count))
+    }
+    "UNTIL" -> {
+      use until <- result.try(rrule_validator_parse_until(value))
+      rrule_validator_set_end_condition(partial, Until(until))
+    }
     "BYDAY" ->
       rrule_validator_set_optional(
         partial.by_day,
@@ -3376,10 +2622,6 @@ fn rrule_validator_apply_part(
         ByMinutePart,
         fn(updated) { PartialRecurrenceRule(..partial, by_minute: updated) },
       )
-    "BYSECOND" -> Error(RruleUnsupportedPart(name: "BYSECOND"))
-    "BYYEARDAY" -> Error(RruleUnsupportedPart(name: "BYYEARDAY"))
-    "BYWEEKNO" -> Error(RruleUnsupportedPart(name: "BYWEEKNO"))
-    "BYSETPOS" -> Error(RruleUnsupportedPart(name: "BYSETPOS"))
     // Weeks always start on Monday here, which is the RFC 5545 default,
     // so WKST=MO changes nothing and is accepted. Other week starts are
     // not implemented.
@@ -3389,10 +2631,24 @@ fn rrule_validator_apply_part(
       case partial.week_start_seen, string.uppercase(value) {
         False, "MO" ->
           Ok(PartialRecurrenceRule(..partial, week_start_seen: True))
-        _, _ -> Error(RruleUnsupportedPart(name: "WKST"))
+        _, _ -> Error(RruleUnsupportedPart(name: name))
       }
-    "BYEASTER" -> Error(RruleUnsupportedPart(name: "BYEASTER"))
+    "BYSECOND" | "BYYEARDAY" | "BYWEEKNO" | "BYSETPOS" | "BYEASTER" ->
+      Error(RruleUnsupportedPart(name: name))
     _ -> Error(RruleUnknownPart(name: name))
+  }
+}
+
+fn rrule_validator_set_end_condition(
+  partial: PartialRecurrenceRule,
+  end_condition: EndCondition,
+) -> Result(PartialRecurrenceRule, RruleValidationError) {
+  case partial.end_condition, end_condition {
+    Forever, _ -> Ok(PartialRecurrenceRule(..partial, end_condition:))
+    Count(_), Count(_) -> Error(RruleDuplicatePart(part: CountPart))
+    Until(_), Until(_) -> Error(RruleDuplicatePart(part: UntilPart))
+    Count(_), _ | Until(_), _ ->
+      Error(RruleMutuallyExclusiveParts(left: CountPart, right: UntilPart))
   }
 }
 
@@ -3402,98 +2658,40 @@ fn rrule_validator_set_optional(
   part: RulePart,
   setter: fn(Option(a)) -> PartialRecurrenceRule,
 ) -> Result(PartialRecurrenceRule, RruleValidationError) {
-  case parsed {
-    Error(error) -> Error(error)
-    Ok(value) ->
-      case current {
-        None -> Ok(setter(Some(value)))
-        Some(_) -> Error(RruleDuplicatePart(part: part))
-      }
-  }
-}
-
-fn rrule_validator_finalize(
-  partial: PartialRecurrenceRule,
-) -> Result(RecurrenceRule, RruleValidationError) {
-  case partial.frequency {
-    None -> Error(RruleMissingPart(part: FreqPart))
-    Some(frequency) -> {
-      let spec =
-        RecurrenceRule(
-          frequency: frequency,
-          interval: case partial.interval {
-            None -> 1
-            Some(interval) -> interval
-          },
-          end_condition: partial.end_condition,
-          by_day: partial.by_day,
-          by_month: partial.by_month,
-          by_month_day: partial.by_month_day,
-          by_hour: partial.by_hour,
-          by_minute: partial.by_minute,
-        )
-
-      case rrule_validator_validate_semantics(spec) {
-        Ok(_) -> Ok(spec)
-        Error(error) -> Error(error)
-      }
-    }
+  use value <- result.try(parsed)
+  case current {
+    None -> Ok(setter(Some(value)))
+    Some(_) -> Error(RruleDuplicatePart(part: part))
   }
 }
 
 fn rrule_validator_validate_semantics(
   spec: RecurrenceRule,
-) -> Result(Nil, RruleValidationError) {
-  case rrule_validator_validate_frequency_compatibility(spec) {
-    Error(error) -> Error(error)
-    Ok(_) ->
-      case
-        rrule_validator_validate_weekday_ordinals(spec.frequency, spec.by_day)
-      {
-        Error(error) -> Error(error)
-        Ok(_) ->
-          case
-            rrule_validator_impossible_month_day(
-              spec.by_month,
-              spec.by_month_day,
-            )
-          {
-            True ->
-              Error(
-                RruleImpossibleDate(
-                  by_month: case spec.by_month {
-                    Some(values) -> rrule_validator_int_list_to_string(values)
-                    None -> "*"
-                  },
-                  by_month_day: case spec.by_month_day {
-                    Some(values) -> rrule_validator_int_list_to_string(values)
-                    None -> "*"
-                  },
-                ),
-              )
-            False -> Ok(Nil)
-          }
-      }
-  }
-}
-
-fn rrule_validator_validate_frequency_compatibility(
-  spec: RecurrenceRule,
-) -> Result(Nil, RruleValidationError) {
-  case spec.frequency, spec.by_month_day {
-    Weekly, Some(_) ->
+) -> Result(RecurrenceRule, RruleValidationError) {
+  use Nil <- result.try(case spec.frequency == Weekly, spec.by_month_day {
+    True, Some(_) ->
       Error(RruleIncompatibleFrequencyAndPart(
         frequency: Weekly,
         part: ByMonthDayPart,
       ))
-    Weekly, None
-    | Secondly, _
-    | Minutely, _
-    | Hourly, _
-    | Daily, _
-    | Monthly, _
-    | Yearly, _
-    -> Ok(Nil)
+    True, None | False, _ -> Ok(Nil)
+  })
+  use Nil <- result.try(rrule_validator_validate_weekday_ordinals(
+    spec.frequency,
+    spec.by_day,
+  ))
+  case rrule_validator_impossible_month_day(spec.by_month, spec.by_month_day) {
+    True -> {
+      let to_string = fn(values) {
+        option.map(values, rrule_validator_int_list_to_string)
+        |> option.unwrap("*")
+      }
+      Error(RruleImpossibleDate(
+        by_month: to_string(spec.by_month),
+        by_month_day: to_string(spec.by_month_day),
+      ))
+    }
+    False -> Ok(spec)
   }
 }
 
@@ -3501,55 +2699,27 @@ fn rrule_validator_validate_weekday_ordinals(
   frequency: Frequency,
   by_day: Option(List(WeekdaySpecifier)),
 ) -> Result(Nil, RruleValidationError) {
-  case by_day {
-    None -> Ok(Nil)
-    Some(values) ->
-      case
-        list.any(values, fn(item) {
-          case item {
-            EveryWeekday(_) -> False
-            NthWeekday(_, _) -> True
-          }
-        })
-      {
-        False -> Ok(Nil)
-        True ->
-          case frequency {
-            Monthly -> rrule_validator_validate_ordinal_range(values, 5)
-            Yearly -> rrule_validator_validate_ordinal_range(values, 53)
-            Secondly | Minutely | Hourly | Daily | Weekly ->
-              Error(RruleNumericWeekdayRequiresMonthlyOrYearly(
-                frequency: frequency,
-              ))
-          }
-      }
+  let bound = case frequency {
+    Monthly -> Some(5)
+    Yearly -> Some(53)
+    Secondly | Minutely | Hourly | Daily | Weekly -> None
   }
-}
-
-fn rrule_validator_validate_ordinal_range(
-  values: List(WeekdaySpecifier),
-  bound: Int,
-) -> Result(Nil, RruleValidationError) {
-  case values {
-    [] -> Ok(Nil)
-    [item, ..rest] ->
-      case item {
-        NthWeekday(ordinal, day) ->
-          case rrule_validator_ordinal_within_bound(ordinal, bound) {
-            True -> rrule_validator_validate_ordinal_range(rest, bound)
-            False ->
-              Error(RruleInvalidPartValue(
-                part: ByDayPart,
-                value: int.to_string(ordinal) <> weekday_to_string(day),
-              ))
-          }
-        EveryWeekday(_) -> rrule_validator_validate_ordinal_range(rest, bound)
-      }
-  }
-}
-
-fn rrule_validator_ordinal_within_bound(ordinal: Int, bound: Int) -> Bool {
-  ordinal != 0 && ordinal >= 0 - bound && ordinal <= bound
+  list.try_each(option.unwrap(by_day, []), fn(item) {
+    case item, bound {
+      EveryWeekday(_), _ -> Ok(Nil)
+      NthWeekday(_, _), None ->
+        Error(RruleNumericWeekdayRequiresMonthlyOrYearly(frequency: frequency))
+      NthWeekday(ordinal, day), Some(bound) ->
+        case int.absolute_value(ordinal) <= bound {
+          True -> Ok(Nil)
+          False ->
+            Error(RruleInvalidPartValue(
+              part: ByDayPart,
+              value: int.to_string(ordinal) <> weekday_to_string(day),
+            ))
+        }
+    }
+  })
 }
 
 fn rrule_validator_impossible_month_day(
@@ -3559,25 +2729,10 @@ fn rrule_validator_impossible_month_day(
   case by_month, by_month_day {
     Some(months), Some(days) ->
       !list.any(months, fn(month) {
-        let maximum = internal_gregorian_days_in_month(2024, month)
-        list.any(days, fn(day) {
-          rrule_validator_day_matches_month_day(day, maximum)
-        })
-        || list.any(days, fn(day) {
-          rrule_validator_day_matches_month_day(
-            day,
-            internal_gregorian_days_in_month(2025, month),
-          )
-        })
+        let maximum = internal_gregorian_longest_month(month)
+        list.any(days, fn(day) { int.absolute_value(day) <= maximum })
       })
-    _, _ -> False
-  }
-}
-
-fn rrule_validator_day_matches_month_day(day: Int, maximum: Int) -> Bool {
-  case day > 0 {
-    True -> day <= maximum
-    False -> 0 - day <= maximum
+    None, _ | Some(_), None -> False
   }
 }
 
@@ -3601,16 +2756,13 @@ fn rrule_validator_parse_positive_int(
   value: String,
 ) -> Result(Int, RruleValidationError) {
   case parse_digits(value) {
-    Error(_) -> Error(RruleInvalidNumber(part, value))
+    Ok(0) -> Error(RruleMustBePositive(part, 0))
     Ok(number) ->
       case civil_integer_is_exact(number) {
+        True -> Ok(number)
         False -> Error(RruleInvalidNumber(part, value))
-        True ->
-          case number > 0 {
-            True -> Ok(number)
-            False -> Error(RruleMustBePositive(part, number))
-          }
       }
+    Error(Nil) -> Error(RruleInvalidNumber(part, value))
   }
 }
 
@@ -3621,106 +2773,53 @@ fn rrule_validator_parse_int_list(
   max: Int,
   reject_zero: Bool,
 ) -> Result(List(Int), RruleValidationError) {
-  case list.any(string.split(value, on: ","), string.is_empty) {
-    True -> Error(RruleInvalidList(part: part, value: value))
-    False ->
-      rrule_validator_parse_int_items(
-        string.split(value, on: ","),
-        part,
-        min,
-        max,
-        reject_zero,
-        [],
-      )
-  }
-}
-
-fn rrule_validator_parse_int_items(
-  values: List(String),
-  part: RulePart,
-  min: Int,
-  max: Int,
-  reject_zero: Bool,
-  acc: List(Int),
-) -> Result(List(Int), RruleValidationError) {
-  case values {
-    [] -> Ok(list.unique(list.sort(acc, by: int.compare)))
-    [value, ..rest] ->
-      // Only BYMONTHDAY, the list that rejects zero, has signed values.
-      case
-        case reject_zero {
-          True -> int.parse(value)
-          False -> parse_digits(value)
-        }
-      {
-        Error(_) -> Error(RruleInvalidNumber(part: part, value: value))
-        Ok(number) ->
-          case
-            rrule_validator_check_int(
-              part,
-              number,
-              value,
-              min,
-              max,
-              reject_zero,
-            )
-          {
-            Error(error) -> Error(error)
-            Ok(_) ->
-              rrule_validator_parse_int_items(
-                rest,
-                part,
-                min,
-                max,
-                reject_zero,
-                [number, ..acc],
-              )
-          }
-      }
-  }
+  use items <- result.try(
+    split_nonempty(value, on: ",")
+    |> result.replace_error(RruleInvalidList(part: part, value: value)),
+  )
+  list.try_map(items, fn(item) {
+    // Only BYMONTHDAY, the list that rejects zero, has signed values.
+    let parsed = case reject_zero {
+      True -> int.parse(item)
+      False -> parse_digits(item)
+    }
+    use number <- result.try(result.replace_error(
+      parsed,
+      RruleInvalidNumber(part: part, value: item),
+    ))
+    rrule_validator_check_int(part, number, item, min, max, reject_zero)
+    |> result.replace(number)
+  })
+  |> result.map(sorted_unique)
 }
 
 fn rrule_validator_parse_weekday_specifiers(
   value: String,
 ) -> Result(List(WeekdaySpecifier), RruleValidationError) {
-  case list.any(string.split(value, on: ","), string.is_empty) {
-    True -> Error(RruleInvalidList(part: ByDayPart, value: value))
-    False ->
-      rrule_validator_collect_weekdays(string.split(value, on: ","), [], value)
-  }
-}
-
-fn rrule_validator_collect_weekdays(
-  values: List(String),
-  acc: List(WeekdaySpecifier),
-  original: String,
-) -> Result(List(WeekdaySpecifier), RruleValidationError) {
-  case values {
-    [] -> Ok(list.unique(list.reverse(acc)))
-    [value, ..rest] ->
-      case rrule_validator_parse_weekday_specifier(value) {
-        Ok(item) ->
-          rrule_validator_collect_weekdays(rest, [item, ..acc], original)
-        Error(Nil) ->
-          Error(RruleInvalidPartValue(part: ByDayPart, value: original))
-      }
-  }
+  use items <- result.try(
+    split_nonempty(value, on: ",")
+    |> result.replace_error(RruleInvalidList(part: ByDayPart, value: value)),
+  )
+  list.try_map(items, rrule_validator_parse_weekday_specifier)
+  |> result.map(list.unique)
+  |> result.replace_error(RruleInvalidPartValue(part: ByDayPart, value: value))
 }
 
 fn rrule_validator_parse_weekday_specifier(
   value: String,
 ) -> Result(WeekdaySpecifier, Nil) {
   let upper = string.uppercase(value)
-  let length = string.length(upper)
-  case length < 2 {
-    True -> Error(Nil)
-    False -> {
-      let prefix_length = length - 2
-      let prefix = string.slice(upper, 0, prefix_length)
-      let suffix = string.slice(upper, prefix_length, 2)
-      use weekday <- result.try(rrule_validator_parse_weekday(suffix))
-      rrule_weekday_ordinal(prefix, weekday)
-    }
+  let ordinal_text = string.drop_end(upper, 2)
+  use weekday <- result.try(
+    rrule_validator_parse_weekday(string.slice(upper, -2, 2)),
+  )
+  case ordinal_text {
+    "" -> Ok(EveryWeekday(weekday))
+    _ ->
+      case int.parse(ordinal_text) {
+        Error(Nil) | Ok(0) -> Error(Nil)
+        Ok(ordinal) -> Ok(NthWeekday(ordinal, weekday))
+      }
   }
 }
 
@@ -3742,133 +2841,54 @@ fn rrule_validator_parse_weekday(
 fn rrule_validator_parse_until(
   value: String,
 ) -> Result(Until, RruleValidationError) {
-  case string.length(value) {
-    8 ->
-      case rrule_validator_parse_date(value) {
-        Ok(date) -> Ok(UntilDate(date))
-        Error(error) -> Error(error)
-      }
-    15 ->
-      case string.slice(from: value, at_index: 8, length: 1) == "T" {
-        True -> rrule_validator_classify_unzed_local_form(value)
-        False -> Error(RruleUntilMalformedDateTime(value: value))
-      }
-    16 ->
-      case string.slice(from: value, at_index: 8, length: 1) == "T" {
-        False -> Error(RruleUntilMalformedDateTime(value: value))
-        True ->
-          case string.slice(from: value, at_index: 15, length: 1) == "Z" {
-            False -> Error(RruleUntilMissingZ(value: value))
-            True ->
-              case rrule_validator_parse_datetime(value) {
-                Ok(datetime) -> Ok(UntilDateTime(datetime))
-                Error(error) -> Error(error)
-              }
-          }
-      }
-    _ -> Error(RruleUntilMalformedDateTime(value: value))
-  }
-}
-
-fn rrule_validator_classify_unzed_local_form(
-  value: String,
-) -> Result(Until, RruleValidationError) {
-  case rrule_validator_parse_local_datetime_components(value) {
-    Ok(_) -> Error(RruleUntilMissingZ(value: value))
-    Error(_) -> Error(RruleUntilMalformedDateTime(value: value))
-  }
-}
-
-fn rrule_validator_parse_local_datetime_components(
-  value: String,
-) -> Result(Nil, Nil) {
-  {
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 0, 4) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 4, 2) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 6, 2) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 9, 2) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 11, 2) |> result.replace_error(Nil),
-    )
-    use _ <- result.try(
-      rrule_validator_parse_fixed_int(value, 13, 2) |> result.replace_error(Nil),
-    )
-    Ok(Nil)
-  }
-}
-
-fn rrule_validator_parse_date(
-  value: String,
-) -> Result(calendar.Date, RruleValidationError) {
-  use year <- result.try(
-    rrule_validator_parse_fixed_int(value, 0, 4)
-    |> result.replace_error(RruleUntilMalformedDateTime(value)),
-  )
-  use month <- result.try(
-    rrule_validator_parse_fixed_int(value, 4, 2)
-    |> result.replace_error(RruleUntilMalformedDateTime(value)),
-  )
-  use day <- result.try(
-    rrule_validator_parse_fixed_int(value, 6, 2)
-    |> result.replace_error(RruleUntilMalformedDateTime(value)),
-  )
-  use month <- result.try(
-    calendar.month_from_int(month)
-    |> result.replace_error(RruleUntilMalformedDateTime(value)),
-  )
-  let date = calendar.Date(year, month, day)
-  case internal_calendar_is_valid_date(date) {
-    True -> Ok(date)
-    False -> Error(RruleUntilMalformedDateTime(value))
-  }
-}
-
-fn rrule_validator_parse_datetime(
-  value: String,
-) -> Result(DateTime, RruleValidationError) {
-  {
-    use date <- result.try(rrule_validator_parse_date_in_datetime(value))
-    use hour <- result.try(
-      rrule_validator_parse_fixed_int(value, 9, 2)
-      |> result.replace_error(RruleUntilMalformedDateTime(value: value)),
-    )
-    use minute <- result.try(
-      rrule_validator_parse_fixed_int(value, 11, 2)
-      |> result.replace_error(RruleUntilMalformedDateTime(value: value)),
-    )
-    use second <- result.try(
-      rrule_validator_parse_fixed_int(value, 13, 2)
-      |> result.replace_error(RruleUntilMalformedDateTime(value: value)),
-    )
-
-    let datetime =
-      DateTime(
-        date: date,
-        time: civil_time(hour: hour, minute: minute, second: second),
-      )
-    case internal_calendar_is_valid_datetime(datetime) {
-      True -> Ok(datetime)
-      False -> Error(RruleUntilMalformedDateTime(value: value))
-    }
-  }
-}
-
-fn rrule_validator_parse_date_in_datetime(
-  value: String,
-) -> Result(calendar.Date, RruleValidationError) {
+  let malformed = RruleUntilMalformedDateTime(value: value)
   case
-    rrule_validator_parse_date(string.slice(from: value, at_index: 0, length: 8))
+    string.length(value),
+    string.slice(from: value, at_index: 8, length: 1),
+    string.slice(from: value, at_index: 15, length: 1)
   {
-    Ok(date) -> Ok(date)
-    Error(_) -> Error(RruleUntilMalformedDateTime(value: value))
+    8, _, _ ->
+      rrule_validator_parse_date(value)
+      |> result.map(UntilDate)
+      |> result.replace_error(malformed)
+    15, "T", _ ->
+      case
+        rrule_validator_parse_fixed_int(value, 0, 8),
+        rrule_validator_parse_fixed_int(value, 9, 6)
+      {
+        Ok(_), Ok(_) -> Error(RruleUntilMissingZ(value: value))
+        _, _ -> Error(malformed)
+      }
+    16, "T", "Z" ->
+      rrule_validator_parse_datetime(value)
+      |> result.map(UntilDateTime)
+      |> result.replace_error(malformed)
+    16, "T", _ -> Error(RruleUntilMissingZ(value: value))
+    _, _, _ -> Error(malformed)
+  }
+}
+
+fn rrule_validator_parse_date(value: String) -> Result(calendar.Date, Nil) {
+  use year <- result.try(rrule_validator_parse_fixed_int(value, 0, 4))
+  use month <- result.try(rrule_validator_parse_fixed_int(value, 4, 2))
+  use day <- result.try(rrule_validator_parse_fixed_int(value, 6, 2))
+  use month <- result.try(calendar.month_from_int(month))
+  let date = calendar.Date(year, month, day)
+  case calendar.is_valid_date(date) {
+    True -> Ok(date)
+    False -> Error(Nil)
+  }
+}
+
+fn rrule_validator_parse_datetime(value: String) -> Result(DateTime, Nil) {
+  use date <- result.try(rrule_validator_parse_date(value))
+  use hour <- result.try(rrule_validator_parse_fixed_int(value, 9, 2))
+  use minute <- result.try(rrule_validator_parse_fixed_int(value, 11, 2))
+  use second <- result.try(rrule_validator_parse_fixed_int(value, 13, 2))
+  let time = civil_time(hour: hour, minute: minute, second: second)
+  case internal_calendar_is_valid_time(time) {
+    True -> Ok(DateTime(date:, time:))
+    False -> Error(Nil)
   }
 }
 
@@ -3895,37 +2915,6 @@ fn parse_digits(text: String) -> Result(Int, Nil) {
   {
     True -> int.parse(text)
     False -> Error(Nil)
-  }
-}
-
-fn rrule_validator_append_int_part(
-  parts: List(String),
-  name: String,
-  values: Option(List(Int)),
-) -> List(String) {
-  case values {
-    None -> parts
-    Some(items) ->
-      list.append(parts, [
-        name <> "=" <> rrule_validator_int_list_to_string(items),
-      ])
-  }
-}
-
-fn rrule_validator_append_weekday_part(
-  parts: List(String),
-  values: Option(List(WeekdaySpecifier)),
-) -> List(String) {
-  case values {
-    None -> parts
-    Some(items) ->
-      list.append(parts, [
-        "BYDAY="
-        <> string.join(
-          list.map(items, rrule_validator_weekday_specifier_to_string),
-          with: ",",
-        ),
-      ])
   }
 }
 
@@ -3966,13 +2955,11 @@ fn rrule_validator_date_to_string(date: calendar.Date) -> String {
 fn rrule_validator_datetime_to_string(datetime: DateTime) -> String {
   let fraction = case datetime.time.nanoseconds {
     0 -> ""
-    nanos -> "." <> string.pad_start(int.to_string(nanos), 9, "0")
+    nanoseconds -> "." <> string.pad_start(int.to_string(nanoseconds), 9, "0")
   }
   rrule_validator_date_to_string(datetime.date)
   <> "T"
-  <> internal_digits_pad2(datetime.time.hours)
-  <> internal_digits_pad2(datetime.time.minutes)
-  <> internal_digits_pad2(datetime.time.seconds)
+  <> internal_digits_time(datetime.time)
   <> fraction
   <> "Z"
 }
@@ -3994,11 +2981,16 @@ pub type RruleParseError {
 pub fn rrule_parse_raw(
   input input: String,
 ) -> Result(RawRRule, RruleParseError) {
-  let trimmed = string.trim(input)
-
-  case trimmed {
+  case string.trim(input) {
     "" -> Error(RruleParseInvalidRule(value: input))
-    _ -> rrule_parser_parse_parts(rrule_parser_strip_prefix(trimmed))
+    trimmed -> {
+      let body = rrule_parser_strip_prefix(trimmed)
+      use parts <- result.try(
+        split_nonempty(body, on: ";")
+        |> result.replace_error(RruleParseInvalidRule(value: body)),
+      )
+      list.try_map(parts, rrule_parser_parse_part) |> result.map(RawRRule)
+    }
   }
 }
 
@@ -4009,38 +3001,15 @@ fn rrule_parser_strip_prefix(input: String) -> String {
   }
 }
 
-fn rrule_parser_parse_parts(body: String) -> Result(RawRRule, RruleParseError) {
-  case body {
-    "" -> Error(RruleParseInvalidRule(value: body))
-    _ ->
-      case list.any(string.split(body, on: ";"), string.is_empty) {
-        True -> Error(RruleParseInvalidRule(value: body))
-        False -> rrule_parser_collect_parts(string.split(body, on: ";"), [])
-      }
-  }
-}
-
-fn rrule_parser_collect_parts(
-  parts: List(String),
-  acc: List(RawRulePart),
-) -> Result(RawRRule, RruleParseError) {
-  case parts {
-    [] -> Ok(RawRRule(parts: list.reverse(acc)))
-    [part, ..rest] ->
-      case string.split_once(string.trim(part), on: "=") {
-        Error(_) -> Error(RruleParseInvalidPartSyntax(value: part))
-        Ok(#(name, value)) ->
-          case string.trim(name) == "" || string.trim(value) == "" {
-            True -> Error(RruleParseEmptyPart(value: part))
-            False ->
-              rrule_parser_collect_parts(rest, [
-                RawRulePart(
-                  name: string.uppercase(string.trim(name)),
-                  value: string.trim(value),
-                ),
-                ..acc
-              ])
-          }
+fn rrule_parser_parse_part(
+  part: String,
+) -> Result(RawRulePart, RruleParseError) {
+  case string.split_once(part, on: "=") {
+    Error(Nil) -> Error(RruleParseInvalidPartSyntax(value: part))
+    Ok(#(name, value)) ->
+      case string.trim(name), string.trim(value) {
+        "", _ | _, "" -> Error(RruleParseEmptyPart(value: part))
+        name, value -> Ok(RawRulePart(name: string.uppercase(name), value:))
       }
   }
 }
@@ -4049,56 +3018,21 @@ fn rrule_evaluator_day_matches(
   plan: RecurrencePlan,
   date: calendar.Date,
 ) -> Bool {
-  let datetime =
-    DateTime(date:, time: civil_time(hour: 0, minute: 0, second: 0))
-  let month_match = case plan.by_month {
+  let month_matches = case plan.by_month {
     None -> True
-    Some(values) ->
-      list.any(values, fn(item) { item == calendar.month_to_int(date.month) })
+    Some(values) -> list.contains(values, calendar.month_to_int(date.month))
   }
-  let month_day_match =
-    rrule_evaluator_month_day_matches(plan.by_month_day, date)
-  let weekday_match =
-    rrule_evaluator_weekday_matches(plan, plan.by_day, datetime)
-
-  month_match
-  && case plan.by_month_day, plan.by_day {
-    Some(_), Some(_) -> month_day_match && weekday_match
-    Some(_), None -> month_day_match
-    None, Some(_) -> weekday_match
-    None, None -> True
-  }
+  month_matches
+  && rrule_evaluator_month_day_matches(plan.by_month_day, date)
+  && rrule_evaluator_weekday_matches(plan, date)
 }
 
 fn rrule_evaluator_base_match(plan: RecurrencePlan, at: DateTime) -> Bool {
-  rrule_evaluator_aligned(plan, at)
-  && rrule_evaluator_day_matches(plan, at.date)
-  && list.any(plan.by_hour, fn(hour) { hour == at.time.hours })
-  && list.any(plan.by_minute, fn(minute) { minute == at.time.minutes })
-  && list.any(plan.seconds, fn(second) { second == at.time.seconds })
-}
-
-fn rrule_evaluator_aligned(plan: RecurrencePlan, at: DateTime) -> Bool {
   recurrence_period_remainder(plan, at) == 0
-}
-
-fn rrule_evaluator_within_until(
-  end_condition: EndCondition,
-  at: DateTime,
-) -> Bool {
-  case end_condition {
-    Until(UntilDate(date)) ->
-      internal_calendar_less_or_equal(
-        at,
-        rrule_evaluator_date_to_datetime(date),
-      )
-    Until(UntilDateTime(limit)) -> internal_calendar_less_or_equal(at, limit)
-    Forever | Count(_) -> True
-  }
-}
-
-fn rrule_evaluator_date_to_datetime(date: calendar.Date) -> DateTime {
-  DateTime(date:, time: civil_time(hour: 23, minute: 59, second: 59))
+  && rrule_evaluator_day_matches(plan, at.date)
+  && list.contains(plan.by_hour, at.time.hours)
+  && list.contains(plan.by_minute, at.time.minutes)
+  && list.contains(plan.seconds, at.time.seconds)
 }
 
 fn rrule_evaluator_month_day_matches(
@@ -4125,15 +3059,14 @@ fn rrule_evaluator_month_day_matches(
 
 fn rrule_evaluator_weekday_matches(
   plan: RecurrencePlan,
-  values: Option(List(WeekdaySpecifier)),
-  at: DateTime,
+  date: calendar.Date,
 ) -> Bool {
-  case values {
+  case plan.by_day {
     None -> True
     Some(items) -> {
-      let actual = internal_calendar_weekday(at)
+      let actual = internal_calendar_weekday(date)
       list.any(items, fn(item) {
-        rrule_evaluator_weekday_specifier_matches(plan, item, actual, at.date)
+        rrule_evaluator_weekday_specifier_matches(plan, item, actual, date)
       })
     }
   }
@@ -4149,56 +3082,23 @@ fn rrule_evaluator_weekday_specifier_matches(
     EveryWeekday(expected) -> expected == actual
     NthWeekday(ordinal, expected) ->
       expected == actual
-      && rrule_evaluator_nth_weekday_matches(plan, ordinal, expected, date)
+      && rrule_evaluator_nth_weekday_matches(plan, ordinal, date)
   }
 }
 
+// Check how many times the date's weekday has occurred in its month or year,
+// counting from the start, or from the end for a negative ordinal.
 fn rrule_evaluator_nth_weekday_matches(
   plan: RecurrencePlan,
   ordinal: Int,
-  weekday: calendar.DayOfWeek,
   date: calendar.Date,
 ) -> Bool {
-  let occurrences = case rrule_evaluator_nth_scope(plan) {
-    YearScope -> rrule_evaluator_weekday_occurrences_in_year(weekday, date.year)
-    MonthScope ->
-      rrule_evaluator_weekday_occurrences_in_month(
-        weekday,
-        date.year,
-        date.month,
-      )
-  }
-
-  case ordinal > 0 {
-    True ->
-      case list.drop(occurrences, ordinal - 1) {
-        [match, ..] ->
-          match.month == calendar.month_to_int(date.month)
-          && match.day == date.day
-        [] -> False
-      }
-    False ->
-      case list.drop(list.reverse(occurrences), { 0 - ordinal } - 1) {
-        [match, ..] ->
-          match.month == calendar.month_to_int(date.month)
-          && match.day == date.day
-        [] -> False
-      }
-  }
-}
-
-type WeekdayScope {
-  MonthScope
-  YearScope
-}
-
-type WeekdayOccurrence {
-  WeekdayOccurrence(month: Int, day: Int)
-}
-
-fn rrule_evaluator_nth_scope(plan: RecurrencePlan) -> WeekdayScope {
-  case plan.frequency, plan.by_month {
-    Yearly, None -> YearScope
+  let month = calendar.month_to_int(date.month)
+  let #(days_before, days_in_scope) = case plan.frequency, plan.by_month {
+    Yearly, None -> #(
+      internal_calendar_days_before_month(date.year, month) + date.day - 1,
+      internal_calendar_days_before_month(date.year, 13),
+    )
     Yearly, Some(_)
     | Monthly, _
     | Weekly, _
@@ -4206,95 +3106,11 @@ fn rrule_evaluator_nth_scope(plan: RecurrencePlan) -> WeekdayScope {
     | Hourly, _
     | Minutely, _
     | Secondly, _
-    -> MonthScope
+    -> #(date.day - 1, internal_gregorian_days_in_month(date.year, month))
   }
-}
-
-fn rrule_evaluator_weekday_occurrences_in_month(
-  weekday: calendar.DayOfWeek,
-  year: Int,
-  month: calendar.Month,
-) -> List(WeekdayOccurrence) {
-  rrule_evaluator_weekday_occurrences_in_month_loop(weekday, year, month, 1, [])
-}
-
-fn rrule_evaluator_weekday_occurrences_in_month_loop(
-  weekday: calendar.DayOfWeek,
-  year: Int,
-  month: calendar.Month,
-  day: Int,
-  acc: List(WeekdayOccurrence),
-) -> List(WeekdayOccurrence) {
-  let maximum =
-    internal_gregorian_days_in_month(year, calendar.month_to_int(month))
-
-  case day > maximum {
-    True -> list.reverse(acc)
-    False -> {
-      let datetime =
-        DateTime(
-          date: calendar.Date(year, month, day),
-          time: civil_time(hour: 0, minute: 0, second: 0),
-        )
-      case internal_calendar_weekday(datetime) == weekday {
-        True ->
-          rrule_evaluator_weekday_occurrences_in_month_loop(
-            weekday,
-            year,
-            month,
-            day + 1,
-            [
-              WeekdayOccurrence(month: calendar.month_to_int(month), day: day),
-              ..acc
-            ],
-          )
-        False ->
-          rrule_evaluator_weekday_occurrences_in_month_loop(
-            weekday,
-            year,
-            month,
-            day + 1,
-            acc,
-          )
-      }
-    }
-  }
-}
-
-fn rrule_evaluator_weekday_occurrences_in_year(
-  weekday: calendar.DayOfWeek,
-  year: Int,
-) -> List(WeekdayOccurrence) {
-  [
-    calendar.January,
-    calendar.February,
-    calendar.March,
-    calendar.April,
-    calendar.May,
-    calendar.June,
-    calendar.July,
-    calendar.August,
-    calendar.September,
-    calendar.October,
-    calendar.November,
-    calendar.December,
-  ]
-  |> list.flat_map(rrule_evaluator_weekday_occurrences_in_month(
-    weekday,
-    year,
-    _,
-  ))
-}
-
-fn rrule_evaluator_weekday_offset(day: calendar.DayOfWeek) -> Int {
-  case day {
-    calendar.Monday -> 0
-    calendar.Tuesday -> 1
-    calendar.Wednesday -> 2
-    calendar.Thursday -> 3
-    calendar.Friday -> 4
-    calendar.Saturday -> 5
-    calendar.Sunday -> 6
+  case ordinal > 0 {
+    True -> days_before / 7 + 1 == ordinal
+    False -> { days_in_scope - 1 - days_before } / 7 + 1 == 0 - ordinal
   }
 }
 
@@ -4480,911 +3296,342 @@ pub type IcalUnknownComponent {
 ///
 /// Check required properties and supported date, integer, escape, and RRULE syntax. RRULE values remain raw rules; this step does not validate them for scheduling. Keep DATE, floating, UTC, TZID, and parameter forms for later encoding. This is not a complete RFC conformance check.
 pub fn ical_validate(raw: IcalRawCalendar) -> Result(IcalCalendar, IcalError) {
-  let IcalRawCalendar(properties: properties, components: components) = raw
-  case ical_validator_find_value(properties, "VERSION") {
-    None -> Error(IcalMissingVersion)
-    Some(version_raw) ->
-      case ical_validator_find_value(properties, "PRODID") {
-        None -> Error(IcalMissingProductId)
-        Some(prod_raw) -> {
-          let method = ical_validator_find_value(properties, "METHOD")
-          let calscale = ical_validator_find_value(properties, "CALSCALE")
-          let x_props = ical_validator_collect_x_properties(properties)
-          {
-            use buckets <- result.try(ical_validator_classify_components(
-              components,
-            ))
+  let IcalRawCalendar(properties:, components:) = raw
+  use version <- result.try(
+    ical_validator_find_value(properties, "VERSION")
+    |> option.to_result(IcalMissingVersion),
+  )
+  use product_id <- result.try(
+    ical_validator_find_value(properties, "PRODID")
+    |> option.to_result(IcalMissingProductId),
+  )
+  let calendar =
+    IcalCalendar(
+      ..ical_new_calendar(version: version, prod_id: product_id),
+      method: ical_validator_find_value(properties, "METHOD"),
+      calscale: ical_validator_find_value(properties, "CALSCALE"),
+      x_properties: ical_validator_collect_x_properties(properties),
+      forms: ical_validator_forms_of(properties),
+    )
+  list.try_fold(components, calendar, ical_validator_add_component)
+}
 
-            let CalendarComponents(
-              events: ical_events,
-              todos: ical_todos,
-              journals: ical_journals,
-              freebusy: ical_freebusy,
-              timezones: ical_timezones,
-              unknowns: unknowns,
-            ) = buckets
-            Ok(IcalCalendar(
-              version: version_raw,
-              product_id: prod_raw,
-              method: method,
-              calscale: calscale,
-              events_rev: ical_events,
-              todos_rev: ical_todos,
-              journals_rev: ical_journals,
-              freebusy_rev: ical_freebusy,
-              timezones_rev: ical_timezones,
-              unknown_components_rev: unknowns,
-              x_properties: x_props,
-              forms: ical_validator_forms_of(properties),
-            ))
-          }
-        }
-      }
+fn ical_validator_add_component(
+  calendar: IcalCalendar,
+  component: IcalRawComponent,
+) -> Result(IcalCalendar, IcalError) {
+  case component.kind {
+    "VEVENT" ->
+      ical_validator_validate_event(component)
+      |> result.map(ical_add_event(calendar, _))
+    "VTODO" ->
+      ical_validator_validate_todo(component)
+      |> result.map(ical_add_todo(calendar, _))
+    "VJOURNAL" ->
+      ical_validator_validate_journal(component)
+      |> result.map(ical_add_journal(calendar, _))
+    "VFREEBUSY" ->
+      ical_validator_validate_freebusy(component)
+      |> result.map(ical_add_freebusy(calendar, _))
+    "VTIMEZONE" ->
+      ical_validator_validate_timezone(component)
+      |> result.map(ical_add_timezone(calendar, _))
+    kind ->
+      Ok(ical_add_unknown_component(
+        calendar,
+        IcalUnknownComponent(
+          kind:,
+          properties: component.properties,
+          children: component.children,
+        ),
+      ))
   }
 }
 
-type CalendarComponents {
-  CalendarComponents(
-    events: List(IcalEvent),
-    todos: List(IcalTodo),
-    journals: List(IcalJournal),
-    freebusy: List(IcalFreeBusy),
-    timezones: List(IcalTimezone),
-    unknowns: List(IcalUnknownComponent),
-  )
+fn ical_validator_required_value(
+  component: IcalRawComponent,
+  name: String,
+) -> Result(String, IcalError) {
+  ical_validator_find_value(component.properties, name)
+  |> option.to_result(IcalMissingComponentProperty(component.kind, name))
 }
 
-fn ical_validator_empty_buckets() -> CalendarComponents {
-  CalendarComponents(
-    events: [],
-    todos: [],
-    journals: [],
-    freebusy: [],
-    timezones: [],
-    unknowns: [],
-  )
-}
-
-fn ical_validator_classify_components(
-  components: List(IcalRawComponent),
-) -> Result(CalendarComponents, IcalError) {
-  // The buckets come out newest first, which is how `Calendar` stores
-  // its components.
-  ical_validator_do_classify(components, ical_validator_empty_buckets())
-}
-
-fn ical_validator_do_classify(
-  components: List(IcalRawComponent),
-  acc: CalendarComponents,
-) -> Result(CalendarComponents, IcalError) {
-  case components {
-    [] -> Ok(acc)
-    [first, ..rest] -> {
-      let IcalRawComponent(kind: kind, ..) = first
-      case kind {
-        "VEVENT" ->
-          case ical_validator_validate_event(first) {
-            Error(err) -> Error(err)
-            Ok(event) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, events: [event, ..acc.events]),
-              )
-          }
-        "VTODO" ->
-          case ical_validator_validate_todo(first) {
-            Error(err) -> Error(err)
-            Ok(todo_item) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, todos: [todo_item, ..acc.todos]),
-              )
-          }
-        "VJOURNAL" ->
-          case ical_validator_validate_journal(first) {
-            Error(err) -> Error(err)
-            Ok(j) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, journals: [j, ..acc.journals]),
-              )
-          }
-        "VFREEBUSY" ->
-          case ical_validator_validate_freebusy(first) {
-            Error(err) -> Error(err)
-            Ok(fb) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, freebusy: [fb, ..acc.freebusy]),
-              )
-          }
-        "VTIMEZONE" ->
-          case ical_validator_validate_timezone(first) {
-            Error(err) -> Error(err)
-            Ok(tz) ->
-              ical_validator_do_classify(
-                rest,
-                CalendarComponents(..acc, timezones: [tz, ..acc.timezones]),
-              )
-          }
-        _ -> {
-          let IcalRawComponent(properties: props, children: children, ..) =
-            first
-          let unknown =
-            IcalUnknownComponent(
-              kind: kind,
-              properties: props,
-              children: children,
-            )
-          ical_validator_do_classify(
-            rest,
-            CalendarComponents(..acc, unknowns: [unknown, ..acc.unknowns]),
-          )
-        }
-      }
-    }
-  }
+fn ical_validator_required_dt(
+  component: IcalRawComponent,
+  name: String,
+) -> Result(DateTime, IcalError) {
+  use found <- result.try(ical_validator_find_dt(component.properties, name))
+  option.to_result(found, IcalMissingComponentProperty(component.kind, name))
 }
 
 fn ical_validator_validate_event(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalEvent, IcalError) {
-  let IcalRawComponent(properties: props, children: children, ..) = comp
-  case ical_validator_find_value(props, "UID") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VEVENT", name: "UID"))
-    Some(uid) ->
-      case ical_validator_find_dt(props, "DTSTAMP") {
-        Error(err) -> Error(err)
-        Ok(None) ->
-          Error(IcalMissingComponentProperty(
-            component: "VEVENT",
-            name: "DTSTAMP",
-          ))
-        Ok(Some(dtstamp)) ->
-          ical_validator_build_event_body(uid, dtstamp, props, children)
-      }
-  }
-}
-
-fn ical_validator_build_event_body(
-  uid: String,
-  dtstamp: DateTime,
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalEvent, IcalError) {
-  case ical_validator_find_dt(props, "DTSTART") {
-    Error(err) -> Error(err)
-    Ok(dtstart) -> {
-      let dtstart_tzid = ical_validator_find_tzid(props, "DTSTART")
-      case ical_validator_find_dt(props, "DTEND") {
-        Error(err) -> Error(err)
-        Ok(dtend) -> {
-          let dtend_tzid = ical_validator_find_tzid(props, "DTEND")
-          ical_validator_build_event_optional(
-            uid,
-            dtstamp,
-            dtstart,
-            dtstart_tzid,
-            dtend,
-            dtend_tzid,
-            props,
-            children,
-          )
-        }
-      }
-    }
-  }
-}
-
-fn ical_validator_build_event_optional(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  dtstart_tzid: Option(String),
-  dtend: Option(DateTime),
-  dtend_tzid: Option(String),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalEvent, IcalError) {
-  case
-    ical_validator_opt_unescape(ical_validator_find_value(props, "SUMMARY"))
-  {
-    Error(err) -> Error(err)
-    Ok(summary) ->
-      case
-        ical_validator_opt_unescape(ical_validator_find_value(
-          props,
-          "DESCRIPTION",
-        ))
-      {
-        Error(err) -> Error(err)
-        Ok(description) ->
-          case
-            ical_validator_opt_unescape(ical_validator_find_value(
-              props,
-              "LOCATION",
-            ))
-          {
-            Error(err) -> Error(err)
-            Ok(location) ->
-              ical_validator_build_event_rest(
-                uid,
-                dtstamp,
-                dtstart,
-                dtstart_tzid,
-                dtend,
-                dtend_tzid,
-                summary,
-                description,
-                location,
-                props,
-                children,
-              )
-          }
-      }
-  }
-}
-
-fn ical_validator_build_event_rest(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  dtstart_tzid: Option(String),
-  dtend: Option(DateTime),
-  dtend_tzid: Option(String),
-  summary: Option(String),
-  description: Option(String),
-  location: Option(String),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalEvent, IcalError) {
-  {
-    use categories_rev <- result.try(ical_validator_categories_of(props))
-    use sequence <- result.try(ical_validator_parse_sequence(props))
-    use created <- result.try(ical_validator_find_dt(props, "CREATED"))
-    use last_modified <- result.try(ical_validator_find_dt(
-      props,
-      "LAST-MODIFIED",
-    ))
-    use rrule_value <- result.try(ical_validator_parse_event_rrule(uid, props))
-    use rdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
-      props,
-      "RDATE",
-    ))
-    use exdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
-      props,
-      "EXDATE",
-    ))
-    ical_validator_finalize_event(
-      uid,
-      dtstamp,
-      dtstart,
-      dtstart_tzid,
-      dtend,
-      dtend_tzid,
-      summary,
-      description,
-      location,
-      categories_rev,
-      sequence,
-      created,
-      last_modified,
-      rrule_value,
-      rdates_rev,
-      exdates_rev,
-      props,
-      children,
-    )
-  }
-}
-
-fn ical_validator_finalize_event(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  dtstart_tzid: Option(String),
-  dtend: Option(DateTime),
-  dtend_tzid: Option(String),
-  summary: Option(String),
-  description: Option(String),
-  location: Option(String),
-  categories_rev: List(#(String, PropertyForm)),
-  sequence: Int,
-  created: Option(DateTime),
-  last_modified: Option(DateTime),
-  rrule_value: Option(RawRRule),
-  rdates_rev: List(#(DateTime, PropertyForm)),
-  exdates_rev: List(#(DateTime, PropertyForm)),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalEvent, IcalError) {
-  case ical_validator_collect_alarms(children) {
-    Error(err) -> Error(err)
-    Ok(alarms_rev) -> {
-      let duration = ical_validator_find_value(props, "DURATION")
-      let status = ical_validator_find_value(props, "STATUS")
-      let organizer = ical_validator_find_value(props, "ORGANIZER")
-      let url = ical_validator_find_value(props, "URL")
-      let transparency = ical_validator_find_value(props, "TRANSP")
-      let attendees_rev = ical_repeated_values(props, "ATTENDEE")
-      let x_props = ical_validator_collect_x_properties(props)
-      Ok(IcalEvent(
-        uid: uid,
-        dtstamp: dtstamp,
-        dtstart: dtstart,
-        dtstart_tzid: dtstart_tzid,
-        dtend: dtend,
-        dtend_tzid: dtend_tzid,
-        duration: duration,
-        summary: summary,
-        description: description,
-        location: location,
-        status: status,
-        organizer: organizer,
-        attendees_rev: attendees_rev,
-        categories_rev: categories_rev,
-        url: url,
-        created: created,
-        last_modified: last_modified,
-        sequence: sequence,
-        transparency: transparency,
-        rrule: rrule_value,
-        rdates_rev: rdates_rev,
-        exdates_rev: exdates_rev,
-        alarms_rev: alarms_rev,
-        x_properties: x_props,
-        forms: ical_validator_forms_of(props),
-      ))
-    }
-  }
-}
-
-fn ical_validator_parse_sequence(
-  props: List(IcalRawProperty),
-) -> Result(Int, IcalError) {
-  case ical_validator_find_value(props, "SEQUENCE") {
-    None -> Ok(0)
-    Some(raw) ->
-      case int.parse(raw) {
-        Ok(v) -> Ok(v)
-        Error(_) -> Error(IcalInvalidInteger(name: "SEQUENCE", raw: raw))
-      }
-  }
+  let props = component.properties
+  use uid <- result.try(ical_validator_required_value(component, "UID"))
+  use dtstamp <- result.try(ical_validator_required_dt(component, "DTSTAMP"))
+  use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
+  use dtend <- result.try(ical_validator_find_dt(props, "DTEND"))
+  use summary <- result.try(ical_validator_find_text(props, "SUMMARY"))
+  use description <- result.try(ical_validator_find_text(props, "DESCRIPTION"))
+  use location <- result.try(ical_validator_find_text(props, "LOCATION"))
+  use categories_rev <- result.try(ical_validator_categories_of(props))
+  use sequence <- result.try(ical_validator_parse_optional_int(
+    props,
+    "SEQUENCE",
+  ))
+  use created <- result.try(ical_validator_find_dt(props, "CREATED"))
+  use last_modified <- result.try(ical_validator_find_dt(props, "LAST-MODIFIED"))
+  use rrule <- result.try(ical_validator_parse_event_rrule(uid, props))
+  use rdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
+    props,
+    "RDATE",
+  ))
+  use exdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
+    props,
+    "EXDATE",
+  ))
+  use alarms_rev <- result.map(ical_validator_collect_alarms(component))
+  IcalEvent(
+    uid:,
+    dtstamp:,
+    dtstart:,
+    dtstart_tzid: ical_validator_find_tzid(props, "DTSTART"),
+    dtend:,
+    dtend_tzid: ical_validator_find_tzid(props, "DTEND"),
+    duration: ical_validator_find_value(props, "DURATION"),
+    summary:,
+    description:,
+    location:,
+    status: ical_validator_find_value(props, "STATUS"),
+    organizer: ical_validator_find_value(props, "ORGANIZER"),
+    attendees_rev: ical_repeated_values(props, "ATTENDEE"),
+    categories_rev:,
+    url: ical_validator_find_value(props, "URL"),
+    created:,
+    last_modified:,
+    sequence: option.unwrap(sequence, 0),
+    transparency: ical_validator_find_value(props, "TRANSP"),
+    rrule:,
+    rdates_rev:,
+    exdates_rev:,
+    alarms_rev:,
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 fn ical_validator_parse_event_rrule(
   uid: String,
   props: List(IcalRawProperty),
 ) -> Result(Option(RawRRule), IcalError) {
-  case ical_validator_collect_values(props, "RRULE") {
+  case list.filter(props, fn(prop) { prop.name == "RRULE" }) {
     [] -> Ok(None)
-    [single] ->
-      case rrule_parse_raw(input: single) {
-        Ok(parsed) -> Ok(Some(parsed))
-        Error(err) -> Error(IcalInvalidRRule(raw: single, error: err))
-      }
+    [IcalRawProperty(raw_value: raw, ..)] ->
+      rrule_parse_raw(input: raw)
+      |> result.map(Some)
+      |> result.map_error(IcalInvalidRRule(raw, _))
     [_, _, ..] -> Error(IcalDuplicateRRule(component_uid: uid))
   }
 }
 
 fn ical_validator_validate_todo(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalTodo, IcalError) {
-  let IcalRawComponent(properties: props, children: children, ..) = comp
-  case ical_validator_find_value(props, "UID") {
-    None -> Error(IcalMissingComponentProperty(component: "VTODO", name: "UID"))
-    Some(uid) ->
-      case ical_validator_find_dt(props, "DTSTAMP") {
-        Error(err) -> Error(err)
-        Ok(None) ->
-          Error(IcalMissingComponentProperty(
-            component: "VTODO",
-            name: "DTSTAMP",
-          ))
-        Ok(Some(dtstamp)) ->
-          ical_validator_build_todo_body(uid, dtstamp, props, children)
-      }
-  }
-}
-
-fn ical_validator_build_todo_body(
-  uid: String,
-  dtstamp: DateTime,
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalTodo, IcalError) {
-  case ical_validator_find_dt(props, "DTSTART") {
-    Error(err) -> Error(err)
-    Ok(dtstart) ->
-      case ical_validator_find_dt(props, "DUE") {
-        Error(err) -> Error(err)
-        Ok(due) ->
-          case ical_validator_find_dt(props, "COMPLETED") {
-            Error(err) -> Error(err)
-            Ok(completed) ->
-              ical_validator_build_todo_optionals(
-                uid,
-                dtstamp,
-                dtstart,
-                due,
-                completed,
-                props,
-                children,
-              )
-          }
-      }
-  }
-}
-
-fn ical_validator_build_todo_optionals(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  due: Option(DateTime),
-  completed: Option(DateTime),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalTodo, IcalError) {
-  case
-    ical_validator_opt_unescape(ical_validator_find_value(props, "SUMMARY"))
-  {
-    Error(err) -> Error(err)
-    Ok(summary) ->
-      case
-        ical_validator_opt_unescape(ical_validator_find_value(
-          props,
-          "DESCRIPTION",
-        ))
-      {
-        Error(err) -> Error(err)
-        Ok(description) ->
-          case ical_validator_categories_of(props) {
-            Error(err) -> Error(err)
-            Ok(categories_rev) ->
-              ical_validator_build_todo_numbers(
-                uid,
-                dtstamp,
-                dtstart,
-                due,
-                completed,
-                summary,
-                description,
-                categories_rev,
-                props,
-                children,
-              )
-          }
-      }
-  }
-}
-
-fn ical_validator_build_todo_numbers(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  due: Option(DateTime),
-  completed: Option(DateTime),
-  summary: Option(String),
-  description: Option(String),
-  categories_rev: List(#(String, PropertyForm)),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalTodo, IcalError) {
-  {
-    use percent_complete <- result.try(ical_validator_parse_optional_int(
-      props,
-      "PERCENT-COMPLETE",
-    ))
-    use priority <- result.try(ical_validator_parse_optional_int(
-      props,
-      "PRIORITY",
-    ))
-    use rrule_value <- result.try(ical_validator_parse_event_rrule(uid, props))
-    use rdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
-      props,
-      "RDATE",
-    ))
-    use exdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
-      props,
-      "EXDATE",
-    ))
-    ical_validator_finalize_todo(
-      uid,
-      dtstamp,
-      dtstart,
-      due,
-      completed,
-      summary,
-      description,
-      categories_rev,
-      percent_complete,
-      priority,
-      rrule_value,
-      rdates_rev,
-      exdates_rev,
-      props,
-      children,
-    )
-  }
-}
-
-fn ical_validator_finalize_todo(
-  uid: String,
-  dtstamp: DateTime,
-  dtstart: Option(DateTime),
-  due: Option(DateTime),
-  completed: Option(DateTime),
-  summary: Option(String),
-  description: Option(String),
-  categories_rev: List(#(String, PropertyForm)),
-  percent_complete: Option(Int),
-  priority: Option(Int),
-  rrule_value: Option(RawRRule),
-  rdates_rev: List(#(DateTime, PropertyForm)),
-  exdates_rev: List(#(DateTime, PropertyForm)),
-  props: List(IcalRawProperty),
-  children: List(IcalRawComponent),
-) -> Result(IcalTodo, IcalError) {
-  case ical_validator_collect_alarms(children) {
-    Error(err) -> Error(err)
-    Ok(alarms_rev) -> {
-      let status = ical_validator_find_value(props, "STATUS")
-      let x_props = ical_validator_collect_x_properties(props)
-      Ok(IcalTodo(
-        uid: uid,
-        dtstamp: dtstamp,
-        dtstart: dtstart,
-        due: due,
-        completed: completed,
-        summary: summary,
-        description: description,
-        status: status,
-        percent_complete: percent_complete,
-        priority: priority,
-        categories_rev: categories_rev,
-        rrule: rrule_value,
-        rdates_rev: rdates_rev,
-        exdates_rev: exdates_rev,
-        alarms_rev: alarms_rev,
-        x_properties: x_props,
-        forms: ical_validator_forms_of(props),
-      ))
-    }
-  }
+  let props = component.properties
+  use uid <- result.try(ical_validator_required_value(component, "UID"))
+  use dtstamp <- result.try(ical_validator_required_dt(component, "DTSTAMP"))
+  use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
+  use due <- result.try(ical_validator_find_dt(props, "DUE"))
+  use completed <- result.try(ical_validator_find_dt(props, "COMPLETED"))
+  use summary <- result.try(ical_validator_find_text(props, "SUMMARY"))
+  use description <- result.try(ical_validator_find_text(props, "DESCRIPTION"))
+  use categories_rev <- result.try(ical_validator_categories_of(props))
+  use percent_complete <- result.try(ical_validator_parse_optional_int(
+    props,
+    "PERCENT-COMPLETE",
+  ))
+  use priority <- result.try(ical_validator_parse_optional_int(
+    props,
+    "PRIORITY",
+  ))
+  use rrule <- result.try(ical_validator_parse_event_rrule(uid, props))
+  use rdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
+    props,
+    "RDATE",
+  ))
+  use exdates_rev <- result.try(ical_validator_parse_datetime_list_prop(
+    props,
+    "EXDATE",
+  ))
+  use alarms_rev <- result.map(ical_validator_collect_alarms(component))
+  IcalTodo(
+    uid:,
+    dtstamp:,
+    dtstart:,
+    due:,
+    completed:,
+    summary:,
+    description:,
+    status: ical_validator_find_value(props, "STATUS"),
+    percent_complete:,
+    priority:,
+    categories_rev:,
+    rrule:,
+    rdates_rev:,
+    exdates_rev:,
+    alarms_rev:,
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 fn ical_validator_parse_optional_int(
   props: List(IcalRawProperty),
   name: String,
 ) -> Result(Option(Int), IcalError) {
-  case ical_validator_find_value(props, name) {
-    None -> Ok(None)
-    Some(raw) ->
-      case int.parse(raw) {
-        Ok(v) -> Ok(Some(v))
-        Error(_) -> Error(IcalInvalidInteger(name: name, raw: raw))
-      }
-  }
+  ical_validator_find_parsed(props, name, fn(raw) {
+    int.parse(raw)
+    |> result.replace_error(IcalInvalidInteger(name: name, raw: raw))
+  })
 }
 
 fn ical_validator_validate_journal(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalJournal, IcalError) {
-  let IcalRawComponent(properties: props, ..) = comp
-  case ical_validator_find_value(props, "UID") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VJOURNAL", name: "UID"))
-    Some(uid) ->
-      case ical_validator_find_dt(props, "DTSTAMP") {
-        Error(err) -> Error(err)
-        Ok(None) ->
-          Error(IcalMissingComponentProperty(
-            component: "VJOURNAL",
-            name: "DTSTAMP",
-          ))
-        Ok(Some(dtstamp)) ->
-          ical_validator_build_journal_body(uid, dtstamp, props)
-      }
-  }
-}
-
-fn ical_validator_build_journal_body(
-  uid: String,
-  dtstamp: DateTime,
-  props: List(IcalRawProperty),
-) -> Result(IcalJournal, IcalError) {
-  {
-    use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
-    use summary <- result.try(
-      ical_validator_opt_unescape(ical_validator_find_value(props, "SUMMARY")),
-    )
-    use description <- result.try(
-      ical_validator_opt_unescape(ical_validator_find_value(
-        props,
-        "DESCRIPTION",
-      )),
-    )
-    use categories_rev <- result.try(ical_validator_categories_of(props))
-
-    let status = ical_validator_find_value(props, "STATUS")
-    let x_props = ical_validator_collect_x_properties(props)
-    Ok(IcalJournal(
-      uid: uid,
-      dtstamp: dtstamp,
-      dtstart: dtstart,
-      summary: summary,
-      description: description,
-      status: status,
-      categories_rev: categories_rev,
-      x_properties: x_props,
-      forms: ical_validator_forms_of(props),
-    ))
-  }
+  let props = component.properties
+  use uid <- result.try(ical_validator_required_value(component, "UID"))
+  use dtstamp <- result.try(ical_validator_required_dt(component, "DTSTAMP"))
+  use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
+  use summary <- result.try(ical_validator_find_text(props, "SUMMARY"))
+  use description <- result.try(ical_validator_find_text(props, "DESCRIPTION"))
+  use categories_rev <- result.map(ical_validator_categories_of(props))
+  IcalJournal(
+    uid:,
+    dtstamp:,
+    dtstart:,
+    summary:,
+    description:,
+    status: ical_validator_find_value(props, "STATUS"),
+    categories_rev:,
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 fn ical_validator_validate_freebusy(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalFreeBusy, IcalError) {
-  let IcalRawComponent(properties: props, ..) = comp
-  case ical_validator_find_value(props, "UID") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VFREEBUSY", name: "UID"))
-    Some(uid) ->
-      case ical_validator_find_dt(props, "DTSTAMP") {
-        Error(err) -> Error(err)
-        Ok(None) ->
-          Error(IcalMissingComponentProperty(
-            component: "VFREEBUSY",
-            name: "DTSTAMP",
-          ))
-        Ok(Some(dtstamp)) ->
-          ical_validator_build_freebusy_body(uid, dtstamp, props)
-      }
-  }
-}
-
-fn ical_validator_build_freebusy_body(
-  uid: String,
-  dtstamp: DateTime,
-  props: List(IcalRawProperty),
-) -> Result(IcalFreeBusy, IcalError) {
-  case ical_validator_find_dt(props, "DTSTART") {
-    Error(err) -> Error(err)
-    Ok(dtstart) ->
-      case ical_validator_find_dt(props, "DTEND") {
-        Error(err) -> Error(err)
-        Ok(dtend) -> {
-          let organizer = ical_validator_find_value(props, "ORGANIZER")
-          let attendees_rev = ical_repeated_values(props, "ATTENDEE")
-          let periods = ical_repeated_values(props, "FREEBUSY")
-          let x_props = ical_validator_collect_x_properties(props)
-          Ok(IcalFreeBusy(
-            uid: uid,
-            dtstamp: dtstamp,
-            dtstart: dtstart,
-            dtend: dtend,
-            organizer: organizer,
-            attendees_rev: attendees_rev,
-            freebusy_periods_rev: periods,
-            x_properties: x_props,
-            forms: ical_validator_forms_of(props),
-          ))
-        }
-      }
-  }
+  let props = component.properties
+  use uid <- result.try(ical_validator_required_value(component, "UID"))
+  use dtstamp <- result.try(ical_validator_required_dt(component, "DTSTAMP"))
+  use dtstart <- result.try(ical_validator_find_dt(props, "DTSTART"))
+  use dtend <- result.map(ical_validator_find_dt(props, "DTEND"))
+  IcalFreeBusy(
+    uid:,
+    dtstamp:,
+    dtstart:,
+    dtend:,
+    organizer: ical_validator_find_value(props, "ORGANIZER"),
+    attendees_rev: ical_repeated_values(props, "ATTENDEE"),
+    freebusy_periods_rev: ical_repeated_values(props, "FREEBUSY"),
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 fn ical_validator_validate_timezone(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalTimezone, IcalError) {
-  let IcalRawComponent(properties: props, children: children, ..) = comp
-  case ical_validator_find_value(props, "TZID") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VTIMEZONE", name: "TZID"))
-    Some(tzid) -> {
-      use last_modified <- result.try(ical_validator_find_dt(
-        props,
-        "LAST-MODIFIED",
-      ))
-
-      let tzurl = ical_validator_find_value(props, "TZURL")
-      {
-        use #(standard_rev, daylight_rev) <- result.try(
-          ical_validator_classify_timezone_children(children),
-        )
-
-        let x_props = ical_validator_collect_x_properties(props)
-        Ok(IcalTimezone(
-          tzid: tzid,
-          last_modified: last_modified,
-          tzurl: tzurl,
-          standard_rev: standard_rev,
-          daylight_rev: daylight_rev,
-          x_properties: x_props,
-          forms: ical_validator_forms_of(props),
-        ))
-      }
-    }
-  }
+  let props = component.properties
+  use tzid <- result.try(ical_validator_required_value(component, "TZID"))
+  use last_modified <- result.try(ical_validator_find_dt(props, "LAST-MODIFIED"))
+  let timezone =
+    IcalTimezone(
+      ..ical_new_timezone(tzid: tzid),
+      last_modified:,
+      tzurl: ical_validator_find_value(props, "TZURL"),
+      x_properties: ical_validator_collect_x_properties(props),
+      forms: ical_validator_forms_of(props),
+    )
+  list.try_fold(component.children, timezone, ical_validator_add_tz_rule)
 }
 
-fn ical_validator_classify_timezone_children(
-  children: List(IcalRawComponent),
-) -> Result(
-  #(
-    List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-    List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-  ),
-  IcalError,
-) {
-  ical_validator_do_classify_tz_children(children, [], [])
-}
-
-fn ical_validator_do_classify_tz_children(
-  children: List(IcalRawComponent),
-  acc_std: List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-  acc_dst: List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-) -> Result(
-  #(
-    List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-    List(#(IcalTimezoneRule, Dict(String, PropertyForm))),
-  ),
-  IcalError,
-) {
-  case children {
-    [] -> Ok(#(acc_std, acc_dst))
-    [first, ..rest] -> {
-      let IcalRawComponent(kind: kind, ..) = first
-      case kind {
-        "STANDARD" ->
-          case ical_validator_validate_tz_rule(first) {
-            Error(err) -> Error(err)
-            Ok(rule) ->
-              ical_validator_do_classify_tz_children(
-                rest,
-                [#(rule, ical_timezone_rule_form(first)), ..acc_std],
-                acc_dst,
-              )
-          }
-        "DAYLIGHT" ->
-          case ical_validator_validate_tz_rule(first) {
-            Error(err) -> Error(err)
-            Ok(rule) ->
-              ical_validator_do_classify_tz_children(rest, acc_std, [
-                #(rule, ical_timezone_rule_form(first)),
-                ..acc_dst
-              ])
-          }
-        _ -> ical_validator_do_classify_tz_children(rest, acc_std, acc_dst)
-      }
+fn ical_validator_add_tz_rule(
+  timezone: IcalTimezone,
+  component: IcalRawComponent,
+) -> Result(IcalTimezone, IcalError) {
+  case component.kind {
+    "STANDARD" -> {
+      use rule <- result.map(ical_validator_validate_tz_rule(component))
+      IcalTimezone(..timezone, standard_rev: [rule, ..timezone.standard_rev])
     }
+    "DAYLIGHT" -> {
+      use rule <- result.map(ical_validator_validate_tz_rule(component))
+      IcalTimezone(..timezone, daylight_rev: [rule, ..timezone.daylight_rev])
+    }
+    _ -> Ok(timezone)
   }
 }
 
 fn ical_validator_validate_tz_rule(
-  comp: IcalRawComponent,
-) -> Result(IcalTimezoneRule, IcalError) {
-  let IcalRawComponent(properties: props, kind: kind, ..) = comp
-  case ical_validator_find_dt(props, "DTSTART") {
-    Error(err) -> Error(err)
-    Ok(None) ->
-      Error(IcalMissingComponentProperty(component: kind, name: "DTSTART"))
-    Ok(Some(dtstart)) ->
-      case ical_validator_find_value(props, "TZOFFSETFROM") {
-        None ->
-          Error(IcalMissingComponentProperty(
-            component: kind,
-            name: "TZOFFSETFROM",
-          ))
-        Some(from) ->
-          case ical_validator_find_value(props, "TZOFFSETTO") {
-            None ->
-              Error(IcalMissingComponentProperty(
-                component: kind,
-                name: "TZOFFSETTO",
-              ))
-            Some(to) -> {
-              use rrule_value <- result.try(ical_validator_parse_event_rrule(
-                kind,
-                props,
-              ))
-
-              let tzname = ical_validator_find_value(props, "TZNAME")
-              Ok(IcalTimezoneRule(
-                dtstart: dtstart,
-                tzoffsetfrom: from,
-                tzoffsetto: to,
-                rrule: rrule_value,
-                tzname: tzname,
-              ))
-            }
-          }
-      }
-  }
+  component: IcalRawComponent,
+) -> Result(#(IcalTimezoneRule, Dict(String, PropertyForm)), IcalError) {
+  let props = component.properties
+  use dtstart <- result.try(ical_validator_required_dt(component, "DTSTART"))
+  use tzoffsetfrom <- result.try(ical_validator_required_value(
+    component,
+    "TZOFFSETFROM",
+  ))
+  use tzoffsetto <- result.try(ical_validator_required_value(
+    component,
+    "TZOFFSETTO",
+  ))
+  use rrule <- result.map(ical_validator_parse_event_rrule(
+    component.kind,
+    props,
+  ))
+  #(
+    IcalTimezoneRule(
+      dtstart:,
+      tzoffsetfrom:,
+      tzoffsetto:,
+      rrule:,
+      tzname: ical_validator_find_value(props, "TZNAME"),
+    ),
+    ical_timezone_rule_form(component),
+  )
 }
 
 fn ical_validator_collect_alarms(
-  children: List(IcalRawComponent),
+  component: IcalRawComponent,
 ) -> Result(List(IcalAlarm), IcalError) {
-  ical_validator_do_collect_alarms(children, [])
-}
-
-fn ical_validator_do_collect_alarms(
-  children: List(IcalRawComponent),
-  acc: List(IcalAlarm),
-) -> Result(List(IcalAlarm), IcalError) {
-  case children {
-    [] -> Ok(acc)
-    [first, ..rest] -> {
-      let IcalRawComponent(kind: kind, ..) = first
-      case kind {
-        "VALARM" ->
-          case ical_validator_validate_alarm(first) {
-            Error(err) -> Error(err)
-            Ok(alarm) -> ical_validator_do_collect_alarms(rest, [alarm, ..acc])
-          }
-        _ -> ical_validator_do_collect_alarms(rest, acc)
-      }
-    }
-  }
+  component.children
+  |> list.filter(fn(child) { child.kind == "VALARM" })
+  |> list.try_map(ical_validator_validate_alarm)
+  |> result.map(list.reverse)
 }
 
 fn ical_validator_validate_alarm(
-  comp: IcalRawComponent,
+  component: IcalRawComponent,
 ) -> Result(IcalAlarm, IcalError) {
-  let IcalRawComponent(properties: props, ..) = comp
-  case ical_validator_find_value(props, "ACTION") {
-    None ->
-      Error(IcalMissingComponentProperty(component: "VALARM", name: "ACTION"))
-    Some(action) ->
-      case ical_validator_find_value(props, "TRIGGER") {
-        None ->
-          Error(IcalMissingComponentProperty(
-            component: "VALARM",
-            name: "TRIGGER",
-          ))
-        Some(trigger) -> ical_validator_build_alarm_body(action, trigger, props)
-      }
-  }
-}
-
-fn ical_validator_build_alarm_body(
-  action: String,
-  trigger: String,
-  props: List(IcalRawProperty),
-) -> Result(IcalAlarm, IcalError) {
-  case
-    ical_validator_opt_unescape(ical_validator_find_value(props, "DESCRIPTION"))
-  {
-    Error(err) -> Error(err)
-    Ok(description) ->
-      case
-        ical_validator_opt_unescape(ical_validator_find_value(props, "SUMMARY"))
-      {
-        Error(err) -> Error(err)
-        Ok(summary) ->
-          case ical_validator_parse_optional_int(props, "REPEAT") {
-            Error(err) -> Error(err)
-            Ok(repeat) -> {
-              let duration = ical_validator_find_value(props, "DURATION")
-              let attendees_rev = ical_repeated_values(props, "ATTENDEE")
-              let x_props = ical_validator_collect_x_properties(props)
-              Ok(IcalAlarm(
-                action: action,
-                trigger: trigger,
-                description: description,
-                summary: summary,
-                repeat: repeat,
-                duration: duration,
-                attendees_rev: attendees_rev,
-                x_properties: x_props,
-                forms: ical_validator_forms_of(props),
-              ))
-            }
-          }
-      }
-  }
+  let props = component.properties
+  use action <- result.try(ical_validator_required_value(component, "ACTION"))
+  use trigger <- result.try(ical_validator_required_value(component, "TRIGGER"))
+  use description <- result.try(ical_validator_find_text(props, "DESCRIPTION"))
+  use summary <- result.try(ical_validator_find_text(props, "SUMMARY"))
+  use repeat <- result.map(ical_validator_parse_optional_int(props, "REPEAT"))
+  IcalAlarm(
+    action:,
+    trigger:,
+    description:,
+    summary:,
+    repeat:,
+    duration: ical_validator_find_value(props, "DURATION"),
+    attendees_rev: ical_repeated_values(props, "ATTENDEE"),
+    x_properties: ical_validator_collect_x_properties(props),
+    forms: ical_validator_forms_of(props),
+  )
 }
 
 const ical_validator_date_properties = [
@@ -5484,66 +3731,49 @@ fn ical_validator_find_value(
   props: List(IcalRawProperty),
   name: String,
 ) -> Option(String) {
-  case list.find(props, fn(p) { p.name == name }) {
-    Ok(prop) -> Some(prop.raw_value)
-    Error(Nil) -> None
-  }
-}
-
-fn ical_validator_collect_values(
-  props: List(IcalRawProperty),
-  name: String,
-) -> List(String) {
-  list.filter_map(props, fn(p) {
-    case p.name == name {
-      True -> Ok(p.raw_value)
-      False -> Error(Nil)
-    }
-  })
+  ical_validator_find_prop(props, name)
+  |> option.map(fn(prop) { prop.raw_value })
 }
 
 fn ical_validator_find_prop(
   props: List(IcalRawProperty),
   name: String,
 ) -> Option(IcalRawProperty) {
-  case list.find(props, fn(p) { p.name == name }) {
-    Ok(prop) -> Some(prop)
-    Error(Nil) -> None
-  }
+  list.find(props, fn(prop) { prop.name == name }) |> option.from_result
 }
 
 fn ical_validator_find_tzid(
   props: List(IcalRawProperty),
   name: String,
 ) -> Option(String) {
-  case ical_validator_find_prop(props, name) {
-    None -> None
-    Some(IcalRawProperty(parameters: params, ..)) ->
-      ical_validator_find_param(params, "TZID")
-  }
-}
-
-fn ical_validator_find_param(
-  params: List(IcalParameter),
-  name: String,
-) -> Option(String) {
-  case list.find(params, fn(p) { p.name == name }) {
-    Ok(IcalParameter(value: v, ..)) -> Some(v)
-    Error(Nil) -> None
-  }
+  use prop <- option.then(ical_validator_find_prop(props, name))
+  list.find(prop.parameters, fn(parameter) { parameter.name == "TZID" })
+  |> option.from_result
+  |> option.map(fn(parameter) { parameter.value })
 }
 
 fn ical_validator_find_dt(
   props: List(IcalRawProperty),
   name: String,
 ) -> Result(Option(DateTime), IcalError) {
+  ical_validator_find_parsed(props, name, ical_validator_parse_datetime(name, _))
+}
+
+fn ical_validator_find_text(
+  props: List(IcalRawProperty),
+  name: String,
+) -> Result(Option(String), IcalError) {
+  ical_validator_find_parsed(props, name, ical_validator_unescape_text)
+}
+
+fn ical_validator_find_parsed(
+  props: List(IcalRawProperty),
+  name: String,
+  parse: fn(String) -> Result(a, IcalError),
+) -> Result(Option(a), IcalError) {
   case ical_validator_find_value(props, name) {
     None -> Ok(None)
-    Some(raw) ->
-      case ical_validator_parse_datetime(name, raw) {
-        Ok(dt) -> Ok(Some(dt))
-        Error(err) -> Error(err)
-      }
+    Some(raw) -> parse(raw) |> result.map(Some)
   }
 }
 
@@ -5558,23 +3788,10 @@ fn ical_validator_collect_x_properties(
   })
 }
 
-fn ical_validator_opt_unescape(
-  value: Option(String),
-) -> Result(Option(String), IcalError) {
-  case value {
-    None -> Ok(None)
-    Some(raw) ->
-      case ical_validator_unescape_text(raw) {
-        Ok(s) -> Ok(Some(s))
-        Error(err) -> Error(err)
-      }
-  }
-}
-
 fn ical_validator_categories_of(
   props: List(IcalRawProperty),
 ) -> Result(List(#(String, PropertyForm)), IcalError) {
-  ical_repeated_parsed(props, "CATEGORIES", ical_validator_split_text_list, [])
+  ical_repeated_parsed(props, "CATEGORIES", ical_validator_split_text_list)
 }
 
 fn ical_validator_split_text_list(
@@ -5614,16 +3831,13 @@ fn ical_validator_do_unescape(
 ) -> Result(String, IcalError) {
   case graphemes {
     [] -> Ok(string.concat(list.reverse(acc)))
-    ["\\", second, ..rest] ->
-      case second {
-        "\\" -> ical_validator_do_unescape(rest, original, ["\\", ..acc])
-        "," -> ical_validator_do_unescape(rest, original, [",", ..acc])
-        ";" -> ical_validator_do_unescape(rest, original, [";", ..acc])
-        "n" -> ical_validator_do_unescape(rest, original, ["\n", ..acc])
-        "N" -> ical_validator_do_unescape(rest, original, ["\n", ..acc])
-        _ -> Error(IcalInvalidEscape(raw: original))
-      }
-    ["\\"] -> Error(IcalInvalidEscape(raw: original))
+    ["\\", "\\" as escaped, ..rest]
+    | ["\\", "," as escaped, ..rest]
+    | ["\\", ";" as escaped, ..rest] ->
+      ical_validator_do_unescape(rest, original, [escaped, ..acc])
+    ["\\", "n", ..rest] | ["\\", "N", ..rest] ->
+      ical_validator_do_unescape(rest, original, ["\n", ..acc])
+    ["\\", ..] -> Error(IcalInvalidEscape(raw: original))
     [first, ..rest] ->
       ical_validator_do_unescape(rest, original, [first, ..acc])
   }
@@ -5637,65 +3851,37 @@ fn ical_validator_parse_datetime(
     True -> string.drop_end(raw, 1)
     False -> raw
   }
-  case string.split_once(stripped, "T") {
-    Ok(#(date_part, time_part)) ->
-      ical_validator_parse_dt_components(name, raw, date_part, time_part)
-    Error(Nil) ->
-      case string.length(stripped) == 8 {
-        True ->
-          ical_validator_parse_dt_components(name, raw, stripped, "000000")
-        False -> Error(IcalInvalidDateTime(name: name, raw: raw))
-      }
-  }
+  let #(date, time) =
+    string.split_once(stripped, "T")
+    |> result.unwrap(#(stripped, "000000"))
+  ical_validator_parse_dt_components(date, time)
+  |> result.replace_error(IcalInvalidDateTime(name: name, raw: raw))
 }
 
 fn ical_validator_parse_dt_components(
-  name: String,
-  raw: String,
-  date_part: String,
-  time_part: String,
-) -> Result(DateTime, IcalError) {
-  case string.length(date_part) == 8 && string.length(time_part) == 6 {
-    False -> Error(IcalInvalidDateTime(name: name, raw: raw))
-    True ->
-      case ical_validator_slice_date_time(date_part, time_part) {
-        Error(_) -> Error(IcalInvalidDateTime(name: name, raw: raw))
-        Ok(#(y, mo, d, h, mi, s)) ->
-          case
-            schedule_ast_try_datetime(
-              year: y,
-              month: mo,
-              day: d,
-              hour: h,
-              minute: mi,
-              second: s,
-            )
-          {
-            Ok(dt) -> Ok(dt)
-            Error(_) -> Error(IcalInvalidDateTime(name: name, raw: raw))
-          }
+  date_text: String,
+  time_text: String,
+) -> Result(DateTime, Nil) {
+  case string.length(date_text) == 8 && string.length(time_text) == 6 {
+    False -> Error(Nil)
+    True -> {
+      use year <- result.try(int.parse(string.slice(date_text, 0, 4)))
+      use month <- result.try(int.parse(string.slice(date_text, 4, 2)))
+      use day <- result.try(int.parse(string.slice(date_text, 6, 2)))
+      use hour <- result.try(int.parse(string.slice(time_text, 0, 2)))
+      use minute <- result.try(int.parse(string.slice(time_text, 2, 2)))
+      use second <- result.try(int.parse(string.slice(time_text, 4, 2)))
+      use month <- result.try(calendar.month_from_int(month))
+      let datetime =
+        DateTime(
+          calendar.Date(year, month, day),
+          civil_time(hour: hour, minute: minute, second: second),
+        )
+      case internal_calendar_is_valid_datetime(datetime) {
+        True -> Ok(datetime)
+        False -> Error(Nil)
       }
-  }
-}
-
-fn ical_validator_slice_date_time(
-  date_part: String,
-  time_part: String,
-) -> Result(#(Int, Int, Int, Int, Int, Int), Nil) {
-  let year = string.slice(date_part, 0, 4)
-  let month = string.slice(date_part, 4, 2)
-  let day = string.slice(date_part, 6, 2)
-  let hour = string.slice(time_part, 0, 2)
-  let minute = string.slice(time_part, 2, 2)
-  let second = string.slice(time_part, 4, 2)
-  {
-    use y <- result.try(int.parse(year) |> result.replace_error(Nil))
-    use mo <- result.try(int.parse(month) |> result.replace_error(Nil))
-    use d <- result.try(int.parse(day) |> result.replace_error(Nil))
-    use h <- result.try(int.parse(hour) |> result.replace_error(Nil))
-    use mi <- result.try(int.parse(minute) |> result.replace_error(Nil))
-    use s <- result.try(int.parse(second) |> result.replace_error(Nil))
-    Ok(#(y, mo, d, h, mi, s))
+    }
   }
 }
 
@@ -5703,35 +3889,14 @@ fn ical_validator_parse_datetime_list_prop(
   props: List(IcalRawProperty),
   name: String,
 ) -> Result(List(#(DateTime, PropertyForm)), IcalError) {
-  ical_repeated_parsed(
-    props,
-    name,
-    ical_validator_parse_datetime_list(name, _),
-    [],
-  )
+  ical_repeated_parsed(props, name, ical_validator_parse_datetime_list(name, _))
 }
 
 fn ical_validator_parse_datetime_list(
   name: String,
   raw: String,
 ) -> Result(List(DateTime), IcalError) {
-  let parts = string.split(raw, ",")
-  ical_validator_do_parse_datetime_list(name, parts, [])
-}
-
-fn ical_validator_do_parse_datetime_list(
-  name: String,
-  parts: List(String),
-  acc: List(DateTime),
-) -> Result(List(DateTime), IcalError) {
-  case parts {
-    [] -> Ok(list.reverse(acc))
-    [first, ..rest] ->
-      case ical_validator_parse_datetime(name, first) {
-        Error(err) -> Error(err)
-        Ok(dt) -> ical_validator_do_parse_datetime_list(name, rest, [dt, ..acc])
-      }
-  }
+  string.split(raw, ",") |> list.try_map(ical_validator_parse_datetime(name, _))
 }
 
 /// Read VERSION from the calendar.
@@ -6088,12 +4253,12 @@ pub fn ical_timezone_tzurl(tz: IcalTimezone) -> Option(String) {
 
 /// Read the timezone's STANDARD rules in their stored order.
 pub fn ical_timezone_standard(tz: IcalTimezone) -> List(IcalTimezoneRule) {
-  tz.standard_rev |> list.reverse |> list.map(fn(pair) { pair.0 })
+  ical_repeated_in_order(tz.standard_rev)
 }
 
 /// Read the timezone's DAYLIGHT rules in their stored order.
 pub fn ical_timezone_daylight(tz: IcalTimezone) -> List(IcalTimezoneRule) {
-  tz.daylight_rev |> list.reverse |> list.map(fn(pair) { pair.0 })
+  ical_repeated_in_order(tz.daylight_rev)
 }
 
 /// Read the timezone's extension-property name/value map.
@@ -7001,7 +5166,7 @@ pub fn ical_with_alarm_x_property(
 /// // Error(IcalPhysicalNewline("METHOD:PUBLISH\nOTHER"))
 /// ```
 pub fn ical_encode(cal: IcalCalendar) -> Result(String, IcalEncodeError) {
-  use lines <- result.try(list.try_map(
+  use lines <- result.map(list.try_map(
     ical_emitter_render_calendar(cal),
     ical_emit_line,
   ))
@@ -7009,52 +5174,41 @@ pub fn ical_encode(cal: IcalCalendar) -> Result(String, IcalEncodeError) {
   |> list.flat_map(ical_emitter_fold_line)
   |> list.map(fn(physical) { physical <> "\r\n" })
   |> string.concat
-  |> Ok
 }
 
 fn ical_emitter_render_calendar(cal: IcalCalendar) -> List(IcalEmission) {
   let forms = cal.forms
-  let header = [
-    IcalLine("BEGIN:VCALENDAR"),
-    ical_emitter_property(forms, "VERSION", ical_version(cal)),
-    ical_emitter_raw_text_property(forms, "PRODID", ical_product_id(cal)),
-  ]
-  let method_lines = case ical_method(cal) {
-    Some(m) -> [ical_emitter_property(forms, "METHOD", m)]
-    None -> []
-  }
-  let calscale_lines = case ical_calscale(cal) {
-    Some(s) -> [ical_emitter_property(forms, "CALSCALE", s)]
-    None -> []
-  }
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_calendar_x_properties(cal))
-  let tz_lines =
-    list.flat_map(ical_timezones(cal), ical_emitter_render_timezone)
-  let event_lines = list.flat_map(ical_events(cal), ical_emitter_render_event)
-  let todo_lines = list.flat_map(ical_todos(cal), ical_emitter_render_todo)
-  let journal_lines =
-    list.flat_map(ical_journals(cal), ical_emitter_render_journal)
-  let freebusy_lines =
-    list.flat_map(ical_freebusy(cal), ical_emitter_render_freebusy)
-  let unknown_lines =
-    list.flat_map(
-      ical_unknown_components(cal),
-      ical_emitter_render_unknown_component,
-    )
+  ical_emitter_component("VCALENDAR", [
+    [
+      ical_emitter_property(forms, "VERSION", cal.version),
+      ical_emitter_raw_text_property(forms, "PRODID", cal.product_id),
+    ],
+    ical_emitter_render_opt(forms, "METHOD", cal.method),
+    ical_emitter_render_opt(forms, "CALSCALE", cal.calscale),
+    ical_emitter_render_x_properties(forms, cal.x_properties),
+    list.flat_map(ical_timezones(cal), ical_emitter_render_timezone),
+    list.flat_map(ical_events(cal), ical_emitter_render_event),
+    list.flat_map(ical_todos(cal), ical_emitter_render_todo),
+    list.flat_map(ical_journals(cal), ical_emitter_render_journal),
+    list.flat_map(ical_freebusy(cal), ical_emitter_render_freebusy),
+    list.flat_map(ical_unknown_components(cal), fn(component) {
+      ical_emitter_render_raw_component(
+        component.kind,
+        component.properties,
+        component.children,
+      )
+    }),
+  ])
+}
 
+fn ical_emitter_component(
+  kind: String,
+  content: List(List(IcalEmission)),
+) -> List(IcalEmission) {
   list.flatten([
-    header,
-    method_lines,
-    calscale_lines,
-    x_lines,
-    tz_lines,
-    event_lines,
-    todo_lines,
-    journal_lines,
-    freebusy_lines,
-    unknown_lines,
-    [IcalLine("END:VCALENDAR")],
+    [IcalLine("BEGIN:" <> kind)],
+    list.flatten(content),
+    [IcalLine("END:" <> kind)],
   ])
 }
 
@@ -7072,426 +5226,173 @@ fn ical_emitter_render_x_properties(
 
 fn ical_emitter_render_event(event: IcalEvent) -> List(IcalEmission) {
   let forms = event.forms
-  let header = [
-    IcalLine("BEGIN:VEVENT"),
-    ical_emitter_property(forms, "UID", ical_event_uid(event)),
-    ical_emitter_render_dt_values(
-      ical_emitter_form_of(forms, "DTSTAMP"),
-      "DTSTAMP",
-      [ical_event_dtstamp(event)],
-      None,
-    ),
-  ]
-  let dtstart_lines =
+  let sequence = case event.sequence == 0 && !dict.has_key(forms, "SEQUENCE") {
+    True -> None
+    False -> Some(event.sequence)
+  }
+  ical_emitter_component("VEVENT", [
+    [ical_emitter_property(forms, "UID", event.uid)],
+    ical_emitter_render_dt_opt(forms, "DTSTAMP", Some(event.dtstamp), None),
     ical_emitter_render_dt_opt(
       forms,
       "DTSTART",
-      ical_event_dtstart(event),
-      ical_event_dtstart_tzid(event),
-    )
-  let dtend_lines =
+      event.dtstart,
+      event.dtstart_tzid,
+    ),
+    ical_emitter_render_dt_opt(forms, "DTEND", event.dtend, event.dtend_tzid),
+    ical_emitter_render_opt(forms, "DURATION", event.duration),
+    ical_emitter_render_text_opt(forms, "SUMMARY", event.summary),
+    ical_emitter_render_text_opt(forms, "DESCRIPTION", event.description),
+    ical_emitter_render_text_opt(forms, "LOCATION", event.location),
+    ical_emitter_render_opt(forms, "STATUS", event.status),
+    ical_emitter_render_opt(forms, "ORGANIZER", event.organizer),
+    ical_emitter_render_lines("ATTENDEE", event.attendees_rev),
+    ical_emitter_render_categories(event.categories_rev),
+    ical_emitter_render_opt(forms, "URL", event.url),
+    ical_emitter_render_dt_opt(forms, "CREATED", event.created, None),
     ical_emitter_render_dt_opt(
       forms,
-      "DTEND",
-      ical_event_dtend(event),
-      ical_event_dtend_tzid(event),
-    )
-  let duration_lines =
-    ical_emitter_render_opt(forms, "DURATION", ical_event_duration(event))
-  let summary_lines =
-    ical_emitter_render_text_opt(forms, "SUMMARY", ical_event_summary(event))
-  let description_lines =
-    ical_emitter_render_text_opt(
-      forms,
-      "DESCRIPTION",
-      ical_event_description(event),
-    )
-  let location_lines =
-    ical_emitter_render_text_opt(forms, "LOCATION", ical_event_location(event))
-  let status_lines =
-    ical_emitter_render_opt(forms, "STATUS", ical_event_status(event))
-  let organizer_lines =
-    ical_emitter_render_opt(forms, "ORGANIZER", ical_event_organizer(event))
-  let attendee_lines =
-    ical_emitter_render_lines("ATTENDEE", event.attendees_rev)
-  let categories_lines = ical_emitter_render_categories(event.categories_rev)
-  let url_lines = ical_emitter_render_opt(forms, "URL", ical_event_url(event))
-  let created_lines = case ical_event_created(event) {
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, "CREATED"),
-        "CREATED",
-        [dt],
-        None,
-      ),
-    ]
-    None -> []
-  }
-  let last_mod_lines = case ical_event_last_modified(event) {
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, "LAST-MODIFIED"),
-        "LAST-MODIFIED",
-        [dt],
-        None,
-      ),
-    ]
-    None -> []
-  }
-  let sequence = ical_event_sequence(event)
-  let sequence_lines = case sequence == 0 && !dict.has_key(forms, "SEQUENCE") {
-    True -> []
-    False -> [ical_emitter_property(forms, "SEQUENCE", int.to_string(sequence))]
-  }
-  let transp_lines =
-    ical_emitter_render_opt(forms, "TRANSP", ical_event_transparency(event))
-  let rrule_lines = case ical_event_rrule(event) {
-    Some(raw) -> [
-      ical_emitter_property(forms, "RRULE", ical_emitter_render_raw_rrule(raw)),
-    ]
-    None -> []
-  }
-  let rdate_lines = ical_emitter_render_dt_list("RDATE", event.rdates_rev)
-  let exdate_lines = ical_emitter_render_dt_list("EXDATE", event.exdates_rev)
-  let alarm_lines =
-    list.flat_map(ical_event_alarms(event), ical_emitter_render_alarm)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_event_x_properties(event))
-
-  list.flatten([
-    header,
-    dtstart_lines,
-    dtend_lines,
-    duration_lines,
-    summary_lines,
-    description_lines,
-    location_lines,
-    status_lines,
-    organizer_lines,
-    attendee_lines,
-    categories_lines,
-    url_lines,
-    created_lines,
-    last_mod_lines,
-    sequence_lines,
-    transp_lines,
-    rrule_lines,
-    rdate_lines,
-    exdate_lines,
-    alarm_lines,
-    x_lines,
-    [IcalLine("END:VEVENT")],
+      "LAST-MODIFIED",
+      event.last_modified,
+      None,
+    ),
+    ical_emitter_render_int_opt(forms, "SEQUENCE", sequence),
+    ical_emitter_render_opt(forms, "TRANSP", event.transparency),
+    ical_emitter_render_rrule_opt(forms, event.rrule),
+    ical_emitter_render_dt_list("RDATE", event.rdates_rev),
+    ical_emitter_render_dt_list("EXDATE", event.exdates_rev),
+    list.flat_map(ical_event_alarms(event), ical_emitter_render_alarm),
+    ical_emitter_render_x_properties(forms, event.x_properties),
   ])
 }
 
 fn ical_emitter_render_todo(t: IcalTodo) -> List(IcalEmission) {
   let forms = t.forms
-  let header = [
-    IcalLine("BEGIN:VTODO"),
-    ical_emitter_property(forms, "UID", ical_todo_uid(t)),
-    ical_emitter_render_dt_values(
-      ical_emitter_form_of(forms, "DTSTAMP"),
-      "DTSTAMP",
-      [ical_todo_dtstamp(t)],
-      None,
-    ),
-  ]
-  let dtstart_lines =
-    ical_emitter_render_dt_opt(forms, "DTSTART", ical_todo_dtstart(t), None)
-  let due_lines =
-    ical_emitter_render_dt_opt(forms, "DUE", ical_todo_due(t), None)
-  let completed_lines = case ical_todo_completed(t) {
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, "COMPLETED"),
-        "COMPLETED",
-        [dt],
-        None,
-      ),
-    ]
-    None -> []
-  }
-  let summary_lines =
-    ical_emitter_render_text_opt(forms, "SUMMARY", ical_todo_summary(t))
-  let description_lines =
-    ical_emitter_render_text_opt(forms, "DESCRIPTION", ical_todo_description(t))
-  let status_lines =
-    ical_emitter_render_opt(forms, "STATUS", ical_todo_status(t))
-  let percent_lines = case ical_todo_percent_complete(t) {
-    Some(n) -> [
-      ical_emitter_property(forms, "PERCENT-COMPLETE", int.to_string(n)),
-    ]
-    None -> []
-  }
-  let priority_lines = case ical_todo_priority(t) {
-    Some(n) -> [ical_emitter_property(forms, "PRIORITY", int.to_string(n))]
-    None -> []
-  }
-  let categories_lines = ical_emitter_render_categories(t.categories_rev)
-  let rrule_lines = case ical_todo_rrule(t) {
-    Some(raw) -> [
-      ical_emitter_property(forms, "RRULE", ical_emitter_render_raw_rrule(raw)),
-    ]
-    None -> []
-  }
-  let rdate_lines = ical_emitter_render_dt_list("RDATE", t.rdates_rev)
-  let exdate_lines = ical_emitter_render_dt_list("EXDATE", t.exdates_rev)
-  let alarm_lines =
-    list.flat_map(ical_todo_alarms(t), ical_emitter_render_alarm)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_todo_x_properties(t))
-
-  list.flatten([
-    header,
-    dtstart_lines,
-    due_lines,
-    completed_lines,
-    summary_lines,
-    description_lines,
-    status_lines,
-    percent_lines,
-    priority_lines,
-    categories_lines,
-    rrule_lines,
-    rdate_lines,
-    exdate_lines,
-    alarm_lines,
-    x_lines,
-    [IcalLine("END:VTODO")],
+  ical_emitter_component("VTODO", [
+    [ical_emitter_property(forms, "UID", t.uid)],
+    ical_emitter_render_dt_opt(forms, "DTSTAMP", Some(t.dtstamp), None),
+    ical_emitter_render_dt_opt(forms, "DTSTART", t.dtstart, None),
+    ical_emitter_render_dt_opt(forms, "DUE", t.due, None),
+    ical_emitter_render_dt_opt(forms, "COMPLETED", t.completed, None),
+    ical_emitter_render_text_opt(forms, "SUMMARY", t.summary),
+    ical_emitter_render_text_opt(forms, "DESCRIPTION", t.description),
+    ical_emitter_render_opt(forms, "STATUS", t.status),
+    ical_emitter_render_int_opt(forms, "PERCENT-COMPLETE", t.percent_complete),
+    ical_emitter_render_int_opt(forms, "PRIORITY", t.priority),
+    ical_emitter_render_categories(t.categories_rev),
+    ical_emitter_render_rrule_opt(forms, t.rrule),
+    ical_emitter_render_dt_list("RDATE", t.rdates_rev),
+    ical_emitter_render_dt_list("EXDATE", t.exdates_rev),
+    list.flat_map(ical_todo_alarms(t), ical_emitter_render_alarm),
+    ical_emitter_render_x_properties(forms, t.x_properties),
   ])
 }
 
-fn ical_emitter_render_journal(j: IcalJournal) -> List(IcalEmission) {
-  let forms = j.forms
-  let header = [
-    IcalLine("BEGIN:VJOURNAL"),
-    ical_emitter_property(forms, "UID", ical_journal_uid(j)),
-    ical_emitter_render_dt_values(
-      ical_emitter_form_of(forms, "DTSTAMP"),
-      "DTSTAMP",
-      [ical_journal_dtstamp(j)],
-      None,
-    ),
-  ]
-  let dtstart_lines =
-    ical_emitter_render_dt_opt(forms, "DTSTART", ical_journal_dtstart(j), None)
-  let summary_lines =
-    ical_emitter_render_text_opt(forms, "SUMMARY", ical_journal_summary(j))
-  let description_lines =
-    ical_emitter_render_text_opt(
-      forms,
-      "DESCRIPTION",
-      ical_journal_description(j),
-    )
-  let status_lines =
-    ical_emitter_render_opt(forms, "STATUS", ical_journal_status(j))
-  let categories_lines = ical_emitter_render_categories(j.categories_rev)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_journal_x_properties(j))
-
-  list.flatten([
-    header,
-    dtstart_lines,
-    summary_lines,
-    description_lines,
-    status_lines,
-    categories_lines,
-    x_lines,
-    [IcalLine("END:VJOURNAL")],
+fn ical_emitter_render_journal(journal: IcalJournal) -> List(IcalEmission) {
+  let forms = journal.forms
+  ical_emitter_component("VJOURNAL", [
+    [ical_emitter_property(forms, "UID", journal.uid)],
+    ical_emitter_render_dt_opt(forms, "DTSTAMP", Some(journal.dtstamp), None),
+    ical_emitter_render_dt_opt(forms, "DTSTART", journal.dtstart, None),
+    ical_emitter_render_text_opt(forms, "SUMMARY", journal.summary),
+    ical_emitter_render_text_opt(forms, "DESCRIPTION", journal.description),
+    ical_emitter_render_opt(forms, "STATUS", journal.status),
+    ical_emitter_render_categories(journal.categories_rev),
+    ical_emitter_render_x_properties(forms, journal.x_properties),
   ])
 }
 
-fn ical_emitter_render_freebusy(fb: IcalFreeBusy) -> List(IcalEmission) {
-  let forms = fb.forms
-  let header = [
-    IcalLine("BEGIN:VFREEBUSY"),
-    ical_emitter_property(forms, "UID", ical_freebusy_uid(fb)),
-    ical_emitter_render_dt_values(
-      ical_emitter_form_of(forms, "DTSTAMP"),
-      "DTSTAMP",
-      [ical_freebusy_dtstamp(fb)],
-      None,
-    ),
-  ]
-  let dtstart_lines =
+fn ical_emitter_render_freebusy(freebusy: IcalFreeBusy) -> List(IcalEmission) {
+  let forms = freebusy.forms
+  ical_emitter_component("VFREEBUSY", [
+    [ical_emitter_property(forms, "UID", freebusy.uid)],
+    ical_emitter_render_dt_opt(forms, "DTSTAMP", Some(freebusy.dtstamp), None),
+    ical_emitter_render_dt_opt(forms, "DTSTART", freebusy.dtstart, None),
+    ical_emitter_render_dt_opt(forms, "DTEND", freebusy.dtend, None),
+    ical_emitter_render_opt(forms, "ORGANIZER", freebusy.organizer),
+    ical_emitter_render_lines("ATTENDEE", freebusy.attendees_rev),
+    ical_emitter_render_lines("FREEBUSY", freebusy.freebusy_periods_rev),
+    ical_emitter_render_x_properties(forms, freebusy.x_properties),
+  ])
+}
+
+fn ical_emitter_render_timezone(timezone: IcalTimezone) -> List(IcalEmission) {
+  let forms = timezone.forms
+  ical_emitter_component("VTIMEZONE", [
+    [ical_emitter_property(forms, "TZID", timezone.tzid)],
     ical_emitter_render_dt_opt(
       forms,
-      "DTSTART",
-      ical_freebusy_dtstart(fb),
+      "LAST-MODIFIED",
+      timezone.last_modified,
       None,
-    )
-  let dtend_lines =
-    ical_emitter_render_dt_opt(forms, "DTEND", ical_freebusy_dtend(fb), None)
-  let organizer_lines =
-    ical_emitter_render_opt(forms, "ORGANIZER", ical_freebusy_organizer(fb))
-  let attendee_lines = ical_emitter_render_lines("ATTENDEE", fb.attendees_rev)
-  let period_lines =
-    ical_emitter_render_lines("FREEBUSY", fb.freebusy_periods_rev)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_freebusy_x_properties(fb))
-
-  list.flatten([
-    header,
-    dtstart_lines,
-    dtend_lines,
-    organizer_lines,
-    attendee_lines,
-    period_lines,
-    x_lines,
-    [IcalLine("END:VFREEBUSY")],
-  ])
-}
-
-fn ical_emitter_render_timezone(tz: IcalTimezone) -> List(IcalEmission) {
-  let forms = tz.forms
-  let header = [
-    IcalLine("BEGIN:VTIMEZONE"),
-    ical_emitter_property(forms, "TZID", ical_timezone_tzid(tz)),
-  ]
-  let last_mod_lines = case ical_timezone_last_modified(tz) {
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, "LAST-MODIFIED"),
-        "LAST-MODIFIED",
-        [dt],
-        None,
-      ),
-    ]
-    None -> []
-  }
-  let tzurl_lines = case ical_timezone_tzurl(tz) {
-    Some(v) -> [ical_emitter_property(forms, "TZURL", v)]
-    None -> []
-  }
-  let standard_lines =
-    list.flat_map(list.reverse(tz.standard_rev), fn(pair) {
-      ical_emitter_render_timezone_rule("STANDARD", pair.0, pair.1)
-    })
-  let daylight_lines =
-    list.flat_map(list.reverse(tz.daylight_rev), fn(pair) {
-      ical_emitter_render_timezone_rule("DAYLIGHT", pair.0, pair.1)
-    })
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_timezone_x_properties(tz))
-
-  list.flatten([
-    header,
-    last_mod_lines,
-    tzurl_lines,
-    standard_lines,
-    daylight_lines,
-    x_lines,
-    [IcalLine("END:VTIMEZONE")],
+    ),
+    ical_emitter_render_opt(forms, "TZURL", timezone.tzurl),
+    timezone.standard_rev
+      |> list.reverse
+      |> list.flat_map(ical_emitter_render_timezone_rule("STANDARD", _)),
+    timezone.daylight_rev
+      |> list.reverse
+      |> list.flat_map(ical_emitter_render_timezone_rule("DAYLIGHT", _)),
+    ical_emitter_render_x_properties(forms, timezone.x_properties),
   ])
 }
 
 fn ical_emitter_render_timezone_rule(
   kind: String,
-  rule: IcalTimezoneRule,
-  forms: Dict(String, PropertyForm),
+  rule_and_forms: #(IcalTimezoneRule, Dict(String, PropertyForm)),
 ) -> List(IcalEmission) {
-  let IcalTimezoneRule(
-    dtstart: dtstart,
-    tzoffsetfrom: from,
-    tzoffsetto: to,
-    rrule: rrule_opt,
-    tzname: tzname_opt,
-  ) = rule
-  let start_form = case dict.get(forms, "DTSTART") {
-    Ok(form) -> form
-    Error(Nil) -> PropertyForm(..ical_validator_utc_form, utc: False)
-  }
-  let header = [
-    IcalLine("BEGIN:" <> kind),
-    ical_emitter_render_dt_values(start_form, "DTSTART", [dtstart], None),
-    ical_emitter_property(forms, "TZOFFSETFROM", from),
-    ical_emitter_property(forms, "TZOFFSETTO", to),
-  ]
-  let rrule_lines = case rrule_opt {
-    Some(raw) -> [
-      ical_emitter_property(forms, "RRULE", ical_emitter_render_raw_rrule(raw)),
-    ]
-    None -> []
-  }
-  let tzname_lines = case tzname_opt {
-    Some(name) -> [ical_emitter_raw_text_property(forms, "TZNAME", name)]
-    None -> []
-  }
-  list.flatten([header, rrule_lines, tzname_lines, [IcalLine("END:" <> kind)]])
+  let #(rule, forms) = rule_and_forms
+  // DTSTART in a rule is local time unless the parsed property said otherwise.
+  let start_form =
+    dict.get(forms, "DTSTART")
+    |> result.unwrap(PropertyForm(..ical_validator_utc_form, utc: False))
+  ical_emitter_component(kind, [
+    [
+      IcalDateLine(start_form, "DTSTART", [rule.dtstart], None),
+      ical_emitter_property(forms, "TZOFFSETFROM", rule.tzoffsetfrom),
+      ical_emitter_property(forms, "TZOFFSETTO", rule.tzoffsetto),
+    ],
+    ical_emitter_render_rrule_opt(forms, rule.rrule),
+    case rule.tzname {
+      Some(name) -> [ical_emitter_raw_text_property(forms, "TZNAME", name)]
+      None -> []
+    },
+  ])
 }
 
 fn ical_emitter_render_alarm(alarm: IcalAlarm) -> List(IcalEmission) {
   let forms = alarm.forms
-  let header = [
-    IcalLine("BEGIN:VALARM"),
-    ical_emitter_property(forms, "ACTION", ical_alarm_action(alarm)),
-    ical_emitter_property(forms, "TRIGGER", ical_alarm_trigger(alarm)),
-  ]
-  let description_lines =
-    ical_emitter_render_text_opt(
-      forms,
-      "DESCRIPTION",
-      ical_alarm_description(alarm),
-    )
-  let summary_lines =
-    ical_emitter_render_text_opt(forms, "SUMMARY", ical_alarm_summary(alarm))
-  let repeat_lines = case ical_alarm_repeat(alarm) {
-    Some(n) -> [ical_emitter_property(forms, "REPEAT", int.to_string(n))]
-    None -> []
-  }
-  let duration_lines =
-    ical_emitter_render_opt(forms, "DURATION", ical_alarm_duration(alarm))
-  let attendee_lines =
-    ical_emitter_render_lines("ATTENDEE", alarm.attendees_rev)
-  let x_lines =
-    ical_emitter_render_x_properties(forms, ical_alarm_x_properties(alarm))
-
-  list.flatten([
-    header,
-    description_lines,
-    summary_lines,
-    repeat_lines,
-    duration_lines,
-    attendee_lines,
-    x_lines,
-    [IcalLine("END:VALARM")],
-  ])
-}
-
-fn ical_emitter_render_unknown_component(
-  uc: IcalUnknownComponent,
-) -> List(IcalEmission) {
-  let IcalUnknownComponent(kind: kind, properties: props, children: children) =
-    uc
-  let prop_lines = list.map(props, ical_emitter_render_raw_property)
-  let child_lines = list.flat_map(children, ical_emitter_render_raw_component)
-  list.flatten([
-    [IcalLine("BEGIN:" <> kind)],
-    prop_lines,
-    child_lines,
-    [IcalLine("END:" <> kind)],
+  ical_emitter_component("VALARM", [
+    [
+      ical_emitter_property(forms, "ACTION", alarm.action),
+      ical_emitter_property(forms, "TRIGGER", alarm.trigger),
+    ],
+    ical_emitter_render_text_opt(forms, "DESCRIPTION", alarm.description),
+    ical_emitter_render_text_opt(forms, "SUMMARY", alarm.summary),
+    ical_emitter_render_int_opt(forms, "REPEAT", alarm.repeat),
+    ical_emitter_render_opt(forms, "DURATION", alarm.duration),
+    ical_emitter_render_lines("ATTENDEE", alarm.attendees_rev),
+    ical_emitter_render_x_properties(forms, alarm.x_properties),
   ])
 }
 
 fn ical_emitter_render_raw_component(
-  comp: IcalRawComponent,
+  kind: String,
+  properties: List(IcalRawProperty),
+  children: List(IcalRawComponent),
 ) -> List(IcalEmission) {
-  let IcalRawComponent(kind: kind, properties: props, children: children, ..) =
-    comp
-  let prop_lines = list.map(props, ical_emitter_render_raw_property)
-  let child_lines = list.flat_map(children, ical_emitter_render_raw_component)
-  list.flatten([
-    [IcalLine("BEGIN:" <> kind)],
-    prop_lines,
-    child_lines,
-    [IcalLine("END:" <> kind)],
+  ical_emitter_component(kind, [
+    list.map(properties, fn(prop) {
+      IcalPropertyLine(prop.name, prop.parameters, prop.raw_value)
+    }),
+    list.flat_map(children, fn(child) {
+      ical_emitter_render_raw_component(
+        child.kind,
+        child.properties,
+        child.children,
+      )
+    }),
   ])
-}
-
-fn ical_emitter_render_raw_property(prop: IcalRawProperty) -> IcalEmission {
-  let IcalRawProperty(name: name, parameters: params, raw_value: value, ..) =
-    prop
-  IcalPropertyLine(name, params, value)
 }
 
 fn ical_emitter_quote_param_if_needed(value: String) -> String {
@@ -7557,9 +5458,28 @@ fn ical_emitter_render_opt(
   value: Option(String),
 ) -> List(IcalEmission) {
   case value {
-    Some(v) -> [ical_emitter_property(forms, name, v)]
+    Some(value) -> [ical_emitter_property(forms, name, value)]
     None -> []
   }
+}
+
+fn ical_emitter_render_int_opt(
+  forms: Dict(String, PropertyForm),
+  name: String,
+  value: Option(Int),
+) -> List(IcalEmission) {
+  ical_emitter_render_opt(forms, name, option.map(value, int.to_string))
+}
+
+fn ical_emitter_render_rrule_opt(
+  forms: Dict(String, PropertyForm),
+  rule: Option(RawRRule),
+) -> List(IcalEmission) {
+  ical_emitter_render_opt(
+    forms,
+    "RRULE",
+    option.map(rule, ical_emitter_render_raw_rrule),
+  )
 }
 
 fn ical_emitter_render_text_opt(
@@ -7577,47 +5497,36 @@ fn ical_emitter_render_text_opt(
 fn ical_emitter_render_dt_opt(
   forms: Dict(String, PropertyForm),
   name: String,
-  dt_opt: Option(DateTime),
-  tzid_opt: Option(String),
+  value: Option(DateTime),
+  tzid: Option(String),
 ) -> List(IcalEmission) {
-  case dt_opt {
+  case value {
     None -> []
-    Some(dt) -> [
-      ical_emitter_render_dt_values(
-        ical_emitter_form_of(forms, name),
-        name,
-        [dt],
-        tzid_opt,
-      ),
+    Some(datetime) -> [
+      IcalDateLine(ical_emitter_form_of(forms, name), name, [datetime], tzid),
     ]
   }
 }
 
 fn ical_emitter_render_dt_list(
   name: String,
-  values: List(#(DateTime, PropertyForm)),
+  values_rev: List(#(DateTime, PropertyForm)),
 ) -> List(IcalEmission) {
-  values
-  |> list.reverse
-  |> list.map(fn(pair) { #(pair.1, pair.0) })
-  |> ical_emitter_group_by_form([])
-  |> list.map(fn(group) {
-    ical_emitter_render_dt_values(group.0, name, group.1, None)
-  })
+  use #(form, values) <- list.map(ical_emitter_group_by_form(values_rev, []))
+  IcalDateLine(form, name, values, None)
 }
 
+// Group neighbours that share a form. The values arrive newest first, and both
+// the groups and the values inside them come out in stored order.
 fn ical_emitter_group_by_form(
-  pairs: List(#(PropertyForm, a)),
+  values_rev: List(#(a, PropertyForm)),
   acc: List(#(PropertyForm, List(a))),
 ) -> List(#(PropertyForm, List(a))) {
-  case pairs, acc {
-    [], _ ->
-      list.reverse(
-        list.map(acc, fn(group) { #(group.0, list.reverse(group.1)) }),
-      )
-    [#(form, value), ..rest], [#(current, values), ..done] if form == current ->
+  case values_rev, acc {
+    [], _ -> acc
+    [#(value, form), ..rest], [#(current, values), ..done] if form == current ->
       ical_emitter_group_by_form(rest, [#(current, [value, ..values]), ..done])
-    [#(form, value), ..rest], _ ->
+    [#(value, form), ..rest], _ ->
       ical_emitter_group_by_form(rest, [#(form, [value]), ..acc])
   }
 }
@@ -7654,7 +5563,9 @@ fn ical_emitter_format_dt_values(
   let render = case is_date, is_local {
     True, _ -> ical_emitter_render_date
     False, True -> ical_emitter_render_datetime
-    False, False -> ical_emitter_render_datetime_utc
+    False, False -> fn(datetime) {
+      ical_emitter_render_datetime(datetime) <> "Z"
+    }
   }
   name
   <> ical_emitter_render_parameters(params)
@@ -7676,54 +5587,35 @@ fn ical_emitter_render_lines(
 }
 
 fn ical_emitter_render_categories(
-  categories: List(#(String, PropertyForm)),
+  categories_rev: List(#(String, PropertyForm)),
 ) -> List(IcalEmission) {
-  categories
-  |> list.reverse
-  |> list.map(fn(pair) { #(pair.1, pair.0) })
-  |> ical_emitter_group_by_form([])
-  |> list.map(fn(group) {
-    IcalPropertyLine(
-      "CATEGORIES",
-      group.0.parameters,
-      string.join(list.map(group.1, ical_emitter_escape_text), ","),
-    )
-  })
+  use #(form, values) <- list.map(
+    ical_emitter_group_by_form(categories_rev, []),
+  )
+  IcalPropertyLine(
+    "CATEGORIES",
+    form.parameters,
+    string.join(list.map(values, ical_emitter_escape_text), ","),
+  )
 }
 
 fn ical_emitter_render_raw_rrule(raw: RawRRule) -> String {
-  let RawRRule(parts: parts) = raw
-  parts
-  |> list.map(fn(p) {
-    let RawRulePart(name: name, value: value) = p
-    name <> "=" <> value
-  })
+  raw.parts
+  |> list.map(fn(part) { part.name <> "=" <> part.value })
   |> string.join(";")
 }
 
-fn ical_emitter_render_date(dt: DateTime) -> String {
-  let calendar.Date(year: y, month: month, day: d) = dt.date
-  let mo = calendar.month_to_int(month)
-  ical_wire_year(y) <> internal_digits_pad2(mo) <> internal_digits_pad2(d)
+fn ical_emitter_render_date(datetime: DateTime) -> String {
+  let calendar.Date(year:, month:, day:) = datetime.date
+  ical_wire_year(year)
+  <> internal_digits_pad2(calendar.month_to_int(month))
+  <> internal_digits_pad2(day)
 }
 
-fn ical_emitter_render_datetime(dt: DateTime) -> String {
-  let DateTime(date: date, time: time) = dt
-  let calendar.Date(year: y, month: month, day: d) = date
-  let mo = calendar.month_to_int(month)
-  let calendar.TimeOfDay(hours: h, minutes: mi, seconds: s, nanoseconds: _) =
-    time
-  ical_wire_year(y)
-  <> internal_digits_pad2(mo)
-  <> internal_digits_pad2(d)
+fn ical_emitter_render_datetime(datetime: DateTime) -> String {
+  ical_emitter_render_date(datetime)
   <> "T"
-  <> internal_digits_pad2(h)
-  <> internal_digits_pad2(mi)
-  <> internal_digits_pad2(s)
-}
-
-fn ical_emitter_render_datetime_utc(dt: DateTime) -> String {
-  ical_emitter_render_datetime(dt) <> "Z"
+  <> internal_digits_time(datetime.time)
 }
 
 fn ical_emitter_escape_text(s: String) -> String {
@@ -7802,41 +5694,11 @@ fn ical_emitter_utf8_byte_length(cp: UtfCodepoint) -> Int {
 ///
 /// Unfold continuation lines and retain property parameters, raw values, and line positions. Accept CRLF, LF, and bare CR physical line endings. Remove one leading BOM only; preserve U+FEFF elsewhere. Typed component requirements are checked separately by `ical_validate`.
 pub fn ical_parse_raw(input: String) -> Result(IcalRawCalendar, IcalError) {
-  use logical_lines <- result.try(
-    ical_lexer_unfold(input)
-    |> result.map_error(ical_parser_lex_error_to_parse_error),
-  )
-  use properties <- result.try(ical_parser_tokenize_all(logical_lines, []))
-  ical_parser_build_calendar(properties)
-}
-
-fn ical_parser_lex_error_to_parse_error(err: IcalLexError) -> IcalError {
-  case err {
-    EmptyIcalInput -> IcalEmptyInputError
-    MalformedIcalLine(line: ln, raw: raw) ->
-      IcalMalformedProperty(line: ln, raw: raw)
-    MalformedIcalParameter(line: ln, raw: raw) ->
-      IcalMalformedParameter(line: ln, raw: raw)
-  }
-}
-
-fn ical_parser_tokenize_all(
-  lines: List(LogicalLine),
-  acc: List(IcalRawProperty),
-) -> Result(List(IcalRawProperty), IcalError) {
-  case lines {
-    [] -> Ok(list.reverse(acc))
-    [first, ..rest] ->
-      case ical_lexer_tokenize_line(first) {
-        Error(err) -> Error(ical_parser_lex_error_to_parse_error(err))
-        Ok(prop) -> ical_parser_tokenize_all(rest, [prop, ..acc])
-      }
-  }
-}
-
-fn ical_parser_build_calendar(
-  properties: List(IcalRawProperty),
-) -> Result(IcalRawCalendar, IcalError) {
+  use logical_lines <- result.try(ical_lexer_unfold(input))
+  use properties <- result.try(list.try_map(
+    logical_lines,
+    ical_lexer_tokenize_line,
+  ))
   case properties {
     [] -> Error(IcalEmptyInputError)
     [first, ..rest] -> ical_parse_calendar_body(first, rest)
@@ -7936,33 +5798,17 @@ type LogicalLine {
   LogicalLine(text: String, line: Int)
 }
 
-type IcalLexError {
-  EmptyIcalInput
-  MalformedIcalLine(line: Int, raw: String)
-  MalformedIcalParameter(line: Int, raw: String)
-}
-
-fn ical_lexer_unfold(input: String) -> Result(List(LogicalLine), IcalLexError) {
-  case input {
-    "" -> Error(EmptyIcalInput)
-    _ -> {
-      let stripped = ical_lexer_strip_bom(input)
-      let normalized =
-        stripped
-        |> string.replace("\r\n", "\n")
-        |> string.replace("\r", "\n")
-      let physical_lines = string.split(normalized, "\n")
-      let folded = ical_lexer_fold_lines(physical_lines, 1, [])
-      let non_empty =
-        list.filter(folded, fn(line) {
-          let LogicalLine(text: text, ..) = line
-          text != ""
-        })
-      case non_empty {
-        [] -> Error(EmptyIcalInput)
-        _ -> Ok(non_empty)
-      }
-    }
+fn ical_lexer_unfold(input: String) -> Result(List(LogicalLine), IcalError) {
+  let lines =
+    ical_lexer_strip_bom(input)
+    |> string.replace("\r\n", "\n")
+    |> string.replace("\r", "\n")
+    |> string.split("\n")
+    |> ical_lexer_fold_lines(1, [])
+    |> list.filter(fn(line) { line.text != "" })
+  case lines {
+    [] -> Error(IcalEmptyInputError)
+    [_, ..] -> Ok(lines)
   }
 }
 
@@ -7983,121 +5829,84 @@ fn ical_lexer_fold_lines(
     [first, ..rest] -> {
       let is_continuation =
         string.starts_with(first, " ") || string.starts_with(first, "\t")
-      case is_continuation, acc {
-        True, [LogicalLine(text: prev_text, line: prev_ln), ..tail] -> {
-          let appended = prev_text <> string.drop_start(first, 1)
-          let new_acc = [LogicalLine(text: appended, line: prev_ln), ..tail]
-          ical_lexer_fold_lines(rest, current_line + 1, new_acc)
-        }
-        // 先頭が継続行の場合は仕様外だが、ロバストに新規行として扱う。
-        True, [] ->
-          ical_lexer_fold_lines(rest, current_line + 1, [
-            LogicalLine(text: first, line: current_line),
-            ..acc
-          ])
-        False, _ ->
-          ical_lexer_fold_lines(rest, current_line + 1, [
-            LogicalLine(text: first, line: current_line),
-            ..acc
-          ])
+      let acc = case is_continuation, acc {
+        True, [previous, ..tail] -> [
+          LogicalLine(
+            ..previous,
+            text: previous.text <> string.drop_start(first, 1),
+          ),
+          ..tail
+        ]
+        // A continuation with nothing before it is outside the RFC grammar;
+        // keep it as a line of its own.
+        True, [] | False, _ -> [
+          LogicalLine(text: first, line: current_line),
+          ..acc
+        ]
       }
+      ical_lexer_fold_lines(rest, current_line + 1, acc)
     }
   }
 }
 
 fn ical_lexer_tokenize_line(
   line: LogicalLine,
-) -> Result(IcalRawProperty, IcalLexError) {
-  let LogicalLine(text, line_number) = line
+) -> Result(IcalRawProperty, IcalError) {
+  let malformed = IcalMalformedProperty(line: line.line, raw: line.text)
   use #(head, raw_value) <- result.try(
-    ical_lexer_split_at_unquoted(string.to_graphemes(text), ":")
-    |> result.replace_error(MalformedIcalLine(line_number, text)),
+    ical_lexer_split_at_unquoted(line.text, ":")
+    |> result.replace_error(malformed),
   )
-  case ical_lexer_split_all_unquoted(string.to_graphemes(head), ";") {
+  case ical_lexer_split_all_unquoted(head, ";") {
     [name, ..parameters] if name != "" -> {
-      use parameters <- result.try(
-        ical_lexer_parse_parameters(parameters, line_number, []),
+      use parameters <- result.map(
+        list.try_map(parameters, ical_lexer_parse_parameter(_, line.line)),
       )
-      Ok(IcalRawProperty(
-        string.uppercase(name),
-        parameters,
-        raw_value,
-        line_number,
-      ))
+      IcalRawProperty(
+        name: string.uppercase(name),
+        parameters: list.flatten(parameters),
+        raw_value:,
+        line: line.line,
+      )
     }
-    _ -> Error(MalformedIcalLine(line_number, text))
-  }
-}
-
-fn ical_lexer_parse_parameters(
-  tokens: List(String),
-  ln: Int,
-  acc: List(IcalParameter),
-) -> Result(List(IcalParameter), IcalLexError) {
-  case tokens {
-    [] -> Ok(list.reverse(acc))
-    [first, ..rest] ->
-      case ical_lexer_parse_parameter(first, ln) {
-        Error(err) -> Error(err)
-        Ok(params) ->
-          ical_lexer_parse_parameters(
-            rest,
-            ln,
-            list.append(list.reverse(params), acc),
-          )
-      }
+    _ -> Error(malformed)
   }
 }
 
 fn ical_lexer_parse_parameter(
   raw: String,
-  ln: Int,
-) -> Result(List(IcalParameter), IcalLexError) {
-  let graphemes = string.to_graphemes(raw)
-  case ical_lexer_split_at_unquoted(graphemes, "=") {
-    Error(_) -> Error(MalformedIcalParameter(line: ln, raw: raw))
+  line: Int,
+) -> Result(List(IcalParameter), IcalError) {
+  let malformed = IcalMalformedParameter(line: line, raw: raw)
+  case ical_lexer_split_at_unquoted(raw, "=") {
+    Error(Nil) | Ok(#("", _)) -> Error(malformed)
     Ok(#(name, value)) ->
-      case name, value {
-        "", _ -> Error(MalformedIcalParameter(line: ln, raw: raw))
-        _, _ ->
-          ical_lexer_split_all_unquoted(string.to_graphemes(value), ",")
-          |> list.try_map(fn(item) {
-            ical_lexer_strip_dquotes(item, raw, ln)
-            |> result.map(fn(stripped) {
-              IcalParameter(name: string.uppercase(name), value: stripped)
-            })
-          })
-      }
+      ical_lexer_split_all_unquoted(value, ",")
+      |> list.try_map(fn(item) {
+        use value <- result.map(ical_lexer_strip_dquotes(item))
+        IcalParameter(name: string.uppercase(name), value:)
+      })
+      |> result.replace_error(malformed)
   }
 }
 
-fn ical_lexer_strip_dquotes(
-  value: String,
-  raw: String,
-  ln: Int,
-) -> Result(String, IcalLexError) {
-  let starts = string.starts_with(value, "\"")
-  let ends = string.ends_with(value, "\"")
-  case starts, ends {
-    True, True -> {
-      // 両端 quote。長さ 1 の場合は中身が空文字列 (というか不正) なので空扱い。
-      let dropped_start = string.drop_start(value, 1)
-      let stripped = string.drop_end(dropped_start, 1)
-      Ok(stripped)
-    }
+fn ical_lexer_strip_dquotes(value: String) -> Result(String, Nil) {
+  case string.starts_with(value, "\""), string.ends_with(value, "\"") {
+    // A lone quote is both the first and the last character, and becomes empty.
+    True, True -> Ok(value |> string.drop_start(1) |> string.drop_end(1))
     False, False -> Ok(value)
-    _, _ -> Error(MalformedIcalParameter(line: ln, raw: raw))
+    True, False | False, True -> Error(Nil)
   }
 }
 
 fn ical_lexer_split_at_unquoted(
-  graphemes: List(String),
+  text: String,
   separator: String,
 ) -> Result(#(String, String), Nil) {
-  ical_lexer_do_split_at_unquoted(graphemes, separator, False, [])
+  ical_lexer_split_at_loop(string.to_graphemes(text), separator, False, [])
 }
 
-fn ical_lexer_do_split_at_unquoted(
+fn ical_lexer_split_at_loop(
   graphemes: List(String),
   separator: String,
   in_quote: Bool,
@@ -8105,37 +5914,33 @@ fn ical_lexer_do_split_at_unquoted(
 ) -> Result(#(String, String), Nil) {
   case graphemes {
     [] -> Error(Nil)
-    [g, ..rest] ->
-      case g, in_quote {
-        "\"", _ ->
-          ical_lexer_do_split_at_unquoted(rest, separator, !in_quote, [g, ..acc])
-        _, False ->
-          case g == separator {
-            True -> {
-              let head = string.concat(list.reverse(acc))
-              let tail = string.concat(rest)
-              Ok(#(head, tail))
-            }
-            False ->
-              ical_lexer_do_split_at_unquoted(rest, separator, in_quote, [
-                g,
-                ..acc
-              ])
-          }
-        _, True ->
-          ical_lexer_do_split_at_unquoted(rest, separator, in_quote, [g, ..acc])
-      }
+    [grapheme, ..rest] if grapheme == separator && !in_quote ->
+      Ok(#(string.concat(list.reverse(acc)), string.concat(rest)))
+    [grapheme, ..rest] ->
+      ical_lexer_split_at_loop(
+        rest,
+        separator,
+        ical_lexer_quote_state(in_quote, after: grapheme),
+        [grapheme, ..acc],
+      )
+  }
+}
+
+fn ical_lexer_quote_state(in_quote: Bool, after grapheme: String) -> Bool {
+  case grapheme {
+    "\"" -> !in_quote
+    _ -> in_quote
   }
 }
 
 fn ical_lexer_split_all_unquoted(
-  graphemes: List(String),
+  text: String,
   separator: String,
 ) -> List(String) {
-  ical_lexer_do_split_all_unquoted(graphemes, separator, False, [], [])
+  ical_lexer_split_all_loop(string.to_graphemes(text), separator, False, [], [])
 }
 
-fn ical_lexer_do_split_all_unquoted(
+fn ical_lexer_split_all_loop(
   graphemes: List(String),
   separator: String,
   in_quote: Bool,
@@ -8143,47 +5948,20 @@ fn ical_lexer_do_split_all_unquoted(
   acc: List(String),
 ) -> List(String) {
   case graphemes {
-    [] -> {
-      let last = string.concat(list.reverse(current))
-      list.reverse([last, ..acc])
-    }
-    [g, ..rest] ->
-      case g, in_quote {
-        "\"", _ ->
-          ical_lexer_do_split_all_unquoted(
-            rest,
-            separator,
-            !in_quote,
-            [g, ..current],
-            acc,
-          )
-        _, False ->
-          case g == separator {
-            True -> {
-              let token = string.concat(list.reverse(current))
-              ical_lexer_do_split_all_unquoted(rest, separator, in_quote, [], [
-                token,
-                ..acc
-              ])
-            }
-            False ->
-              ical_lexer_do_split_all_unquoted(
-                rest,
-                separator,
-                in_quote,
-                [g, ..current],
-                acc,
-              )
-          }
-        _, True ->
-          ical_lexer_do_split_all_unquoted(
-            rest,
-            separator,
-            in_quote,
-            [g, ..current],
-            acc,
-          )
-      }
+    [] -> list.reverse([string.concat(list.reverse(current)), ..acc])
+    [grapheme, ..rest] if grapheme == separator && !in_quote ->
+      ical_lexer_split_all_loop(rest, separator, in_quote, [], [
+        string.concat(list.reverse(current)),
+        ..acc
+      ])
+    [grapheme, ..rest] ->
+      ical_lexer_split_all_loop(
+        rest,
+        separator,
+        ical_lexer_quote_state(in_quote, after: grapheme),
+        [grapheme, ..current],
+        acc,
+      )
   }
 }
 
@@ -8208,11 +5986,13 @@ pub type ScheduleKind {
 /// Return the stable kind label of a built-in event body.
 pub fn event_body_kind(body: EventBody) -> String {
   case body {
-    Scheduled(_, _, _) -> "scheduled"
-    FileSystem(event) ->
-      "file_system:" <> event_builtin_body_file_system_op_label(event)
-    Manual(_, _) -> "manual"
-    Custom(name, _) -> "custom:" <> name
+    Scheduled(..) -> "scheduled"
+    FileSystem(event) -> {
+      let labels = list.map(ops_to_list(ops: event.ops), op_to_string)
+      "file_system:" <> string.lowercase(string.join(labels, "+"))
+    }
+    Manual(..) -> "manual"
+    Custom(kind:, ..) -> "custom:" <> kind
   }
 }
 
@@ -8228,17 +6008,19 @@ pub fn builtin_event(
   Event(
     id: id,
     occurred_at: occurred_at,
-    source: event_builtin_body_derived_source(body, source_id),
+    source: Source(
+      kind: event_body_source_kind(body),
+      id: source_id,
+      name: None,
+    ),
     body: body,
-    metadata: event_metadata_empty(),
+    metadata: Metadata(
+      correlation_id: None,
+      causation_id: None,
+      trace_id: None,
+      attributes: dict.new(),
+    ),
   )
-}
-
-fn event_builtin_body_derived_source(
-  body: EventBody,
-  source_id: String,
-) -> Source {
-  event_source_new(kind: event_body_source_kind(body), id: source_id)
 }
 
 /// Derive the source classification of a built-in event body.
@@ -8249,19 +6031,6 @@ pub fn event_body_source_kind(body: EventBody) -> SourceKind {
     Manual(_, _) -> ManualSource
     Custom(name, _) -> CustomSource(name)
   }
-}
-
-fn event_builtin_body_file_system_op_label(event: WatchEvent) -> String {
-  event
-  |> filesystem_event_ops
-  |> ops_to_list
-  |> list.map(event_builtin_body_op_label)
-  |> string.join("+")
-}
-
-fn event_builtin_body_op_label(op: Op) -> String {
-  op_to_string(op: op)
-  |> string.lowercase
 }
 
 fn civil_time(
@@ -8299,30 +6068,23 @@ fn civil_time(
 pub fn datetime_validate(
   value: DateTime,
 ) -> Result(ValidDateTime, DateTimeError) {
-  let date = value.date
-  let time = value.time
-  case civil_integer_is_exact(date.year) {
-    False -> Error(DateTimeYearOutOfRange(date.year))
-    True ->
-      case calendar.is_valid_date(date) {
-        False ->
-          Error(InvalidDate(
-            date.year,
-            calendar.month_to_int(date.month),
-            date.day,
-          ))
-        True ->
-          case calendar.is_valid_time_of_day(time) && time.nanoseconds == 0 {
-            False ->
-              Error(InvalidTime(
-                time.hours,
-                time.minutes,
-                time.seconds,
-                time.nanoseconds,
-              ))
-            True -> Ok(ValidDateTime(value))
-          }
-      }
+  let DateTime(date:, time:) = value
+  case
+    civil_integer_is_exact(date.year),
+    calendar.is_valid_date(date),
+    internal_calendar_is_valid_time(time)
+  {
+    False, _, _ -> Error(DateTimeYearOutOfRange(date.year))
+    True, False, _ ->
+      Error(InvalidDate(date.year, calendar.month_to_int(date.month), date.day))
+    True, True, False ->
+      Error(InvalidTime(
+        time.hours,
+        time.minutes,
+        time.seconds,
+        time.nanoseconds,
+      ))
+    True, True, True -> Ok(ValidDateTime(value))
   }
 }
 
@@ -8411,13 +6173,25 @@ pub fn cron_options() -> CronOptions {
 /// // Error(CronOutOfRange(CronMinute, 0, 59, 90))
 /// ```
 pub fn cron_new(options: CronOptions) -> Result(Cron, CronValidationError) {
-  cron_validator_from_selectors(
-    minute: options.minute,
-    hour: options.hour,
-    day_of_month: options.day_of_month,
-    month: options.month,
-    day_of_week: options.day_of_week,
-  )
+  let check = cron_validator_check_selector
+  use minute <- result.try(check(cron_minute_rule, options.minute))
+  use hour <- result.try(check(cron_hour_rule, options.hour))
+  use day_of_month <- result.try(check(
+    cron_day_of_month_rule,
+    options.day_of_month,
+  ))
+  use month <- result.try(check(cron_month_rule, options.month))
+  use day_of_week <- result.try(check(
+    cron_day_of_week_rule,
+    options.day_of_week,
+  ))
+  cron_validator_validate_semantics(Cron(
+    minute:,
+    hour:,
+    day_of_month:,
+    month:,
+    day_of_week:,
+  ))
 }
 
 /// Return the validated selectors as ordinary cron options.
@@ -8460,16 +6234,40 @@ pub fn rrule_options(frequency: Frequency) -> RecurrenceOptions {
 pub fn rrule_new(
   options: RecurrenceOptions,
 ) -> Result(RecurrenceRule, RruleValidationError) {
-  rrule_validator_from_parts(
-    frequency: options.frequency,
-    interval: options.interval,
-    end_condition: options.end_condition,
-    by_day: options.by_day,
-    by_month: options.by_month,
-    by_month_day: options.by_month_day,
-    by_hour: options.by_hour,
-    by_minute: options.by_minute,
-  )
+  let RecurrenceOptions(
+    frequency:,
+    interval:,
+    end_condition:,
+    by_day:,
+    by_month:,
+    by_month_day:,
+    by_hour:,
+    by_minute:,
+  ) = options
+  let check_list = rrule_validator_check_int_list
+  use Nil <- result.try(rrule_validator_check_positive(IntervalPart, interval))
+  use Nil <- result.try(rrule_validator_check_end_condition(end_condition))
+  use by_day <- result.try(rrule_validator_check_weekday_list(by_day))
+  use by_month <- result.try(check_list(ByMonthPart, by_month, 1, 12, False))
+  use by_month_day <- result.try(check_list(
+    ByMonthDayPart,
+    by_month_day,
+    -31,
+    31,
+    True,
+  ))
+  use by_hour <- result.try(check_list(ByHourPart, by_hour, 0, 23, False))
+  use by_minute <- result.try(check_list(ByMinutePart, by_minute, 0, 59, False))
+  rrule_validator_validate_semantics(RecurrenceRule(
+    frequency:,
+    interval:,
+    end_condition:,
+    by_day:,
+    by_month:,
+    by_month_day:,
+    by_hour:,
+    by_minute:,
+  ))
 }
 
 /// Return the validated rule as ordinary recurrence options.
@@ -8578,7 +6376,25 @@ pub fn diff_snapshots(
   current: Snapshot,
   observing observing: Set(Op),
 ) -> List(WatchEvent) {
-  filesystem_diff_diff(prev: previous, curr: current, watch: observing)
+  // Observing without Rename gets the Remove and Create pair, so a move is
+  // still visible to a Create or Remove subscriber.
+  let renames = case set.contains(observing, Rename) {
+    True -> filesystem_diff_detect_renames(previous, current)
+    False -> dict.new()
+  }
+  let suppressed_old_paths =
+    filesystem_diff_renames_suppressed_paths(renames, current)
+
+  filesystem_diff_path_union(previous, current)
+  |> list.filter(fn(key) { !set.contains(suppressed_old_paths, key) })
+  |> list.filter_map(filesystem_diff_build_event_for(
+    _,
+    previous,
+    current,
+    renames,
+    observing,
+  ))
+  |> list.sort(fn(a, b) { string.compare(a.path.value, b.path.value) })
 }
 
 /// Return whether the event occurred strictly after the supplied civil time.
@@ -8586,7 +6402,7 @@ pub fn event_occurred_after(
   event: Event(body),
   after after: ValidDateTime,
 ) -> Bool {
-  internal_calendar_greater_than(event.occurred_at.value, after.value)
+  internal_calendar_less_than(after.value, event.occurred_at.value)
 }
 
 /// Return whether the event occurred strictly before the supplied civil time.
@@ -8603,7 +6419,7 @@ pub fn event_occurred_between(
   from from: ValidDateTime,
   until until: ValidDateTime,
 ) -> Bool {
-  internal_calendar_greater_or_equal(event.occurred_at.value, from.value)
+  internal_calendar_less_or_equal(from.value, event.occurred_at.value)
   && internal_calendar_less_or_equal(event.occurred_at.value, until.value)
 }
 
@@ -8644,8 +6460,22 @@ fn civil_position(value: DateTime) -> CivilPosition {
     )
     + value.date.day
     - 1
-  let time = value.time
-  CivilPosition(era, day, time.hours * 3600 + time.minutes * 60 + time.seconds)
+  CivilPosition(era, day, civil_second_of_day(value.time))
+}
+
+fn civil_second_of_day(time: calendar.TimeOfDay) -> Int {
+  time.hours * 3600 + time.minutes * 60 + time.seconds
+}
+
+// Exact in JavaScript only while the positions are less than about 700,000
+// eras apart.
+fn civil_seconds_between(from: CivilPosition, to: CivilPosition) -> Int {
+  { to.era - from.era }
+  * 12_622_780_800
+  + { to.day - from.day }
+  * 86_400
+  + to.second
+  - from.second
 }
 
 fn civil_days_before_year(year: Int) -> Int {
@@ -8666,7 +6496,7 @@ fn civil_year_in_era(day: Int, low: Int, high: Int) -> Int {
 }
 
 fn civil_month_and_day(year: Int, ordinal: Int) -> #(calendar.Month, Int) {
-  let leap_day = case internal_gregorian_is_leap_year(year) {
+  let leap_day = case calendar.is_leap_year(year) {
     True -> 1
     False -> 0
   }
@@ -8711,18 +6541,16 @@ fn civil_join_year(era: Int, year: Int) -> Result(Int, ScheduleError) {
 }
 
 fn civil_datetime(position: CivilPosition) -> Result(DateTime, ScheduleError) {
-  let year_in_era = civil_year_in_era(position.day, 0, 399)
-  use year <- result.try(civil_join_year(position.era, year_in_era))
-  let day_of_year = position.day - civil_days_before_year(year_in_era)
-  let #(month, day) = civil_month_and_day(year_in_era, day_of_year)
-  Ok(DateTime(
-    calendar.Date(year, month, day),
+  let date = civil_cycle_date(position)
+  use year <- result.map(civil_join_year(position.era, date.year))
+  DateTime(
+    calendar.Date(..date, year:),
     civil_time(
       hour: position.second / 3600,
       minute: position.second % 3600 / 60,
       second: position.second % 60,
     ),
-  ))
+  )
 }
 
 fn civil_add_days_to_position(
@@ -8738,13 +6566,7 @@ fn civil_add_seconds(
   value: DateTime,
   seconds: Int,
 ) -> Result(DateTime, ScheduleError) {
-  let position = civil_position(value)
-  let #(days, seconds) = civil_divmod(seconds, 86_400)
-  let #(carry, second) = civil_divmod(position.second + seconds, 86_400)
-  civil_datetime(civil_add_days_to_position(
-    CivilPosition(..position, second: second),
-    days + carry,
-  ))
+  civil_datetime(civil_position_add_seconds(civil_position(value), seconds))
 }
 
 // Both operands are normalized before entering the doubling loop, so neither
@@ -8824,11 +6646,9 @@ type SearchBudget {
 }
 
 type PeriodScan {
-  PeriodScan(
-    found: Option(CivilPosition),
-    whole_empty: Bool,
-    budget: SearchBudget,
-  )
+  PeriodFound(CivilPosition, SearchBudget)
+  // `whole_empty` is False when the period has candidates before the boundary.
+  PeriodEmpty(whole_empty: Bool, budget: SearchBudget)
 }
 
 fn search_spend(budget: SearchBudget) -> Result(SearchBudget, ScheduleError) {
@@ -8894,11 +6714,14 @@ fn recurrence_period_start(
     Minutely -> CivilPosition(..position, second: position.second / 60 * 60)
     Hourly -> CivilPosition(..position, second: position.second / 3600 * 3600)
     Daily -> CivilPosition(..position, second: 0)
-    Weekly ->
+    Weekly -> {
+      let days_since_monday =
+        { internal_calendar_day_of_week_number(date) + 6 } % 7
       civil_add_days_to_position(
         CivilPosition(..position, second: 0),
-        0 - rrule_evaluator_weekday_offset(calendar.day_of_week(date)),
+        0 - days_since_monday,
       )
+    }
     Monthly ->
       civil_position_month_start(
         position.era,
@@ -9081,30 +6904,16 @@ fn recurrence_find(
     False -> {
       let start = recurrence_period_start(plan, target)
       let remainder = recurrence_period_remainder(plan, target)
-      case remainder == 0 {
-        True ->
-          recurrence_search_periods(
-            plan,
-            boundary,
-            start,
-            0,
-            recurrence_cycle(plan),
-            budget,
-          )
+      use #(start, budget) <- result.try(case remainder == 0 {
+        True -> Ok(#(start, budget))
         False -> {
-          use budget <- result.try(search_spend(budget))
-          let next =
-            civil_shift_period(start, plan.frequency, plan.interval - remainder)
-          recurrence_search_periods(
-            plan,
-            boundary,
-            next,
-            0,
-            recurrence_cycle(plan),
-            budget,
-          )
+          use budget <- result.map(search_spend(budget))
+          let steps = plan.interval - remainder
+          #(civil_shift_period(start, plan.frequency, steps), budget)
         }
-      }
+      })
+      let cycle = recurrence_cycle(plan)
+      recurrence_search_periods(plan, boundary, start, 0, cycle, budget)
     }
   }
 }
@@ -9192,6 +7001,14 @@ fn recurrence_first_time(
           }
       }
   }
+}
+
+fn recurrence_first_allowed_time(
+  plan: RecurrencePlan,
+  low: Int,
+  high: Int,
+) -> Option(Int) {
+  recurrence_first_time(plan.by_hour, plan.by_minute, plan.seconds, low, high)
 }
 
 fn recurrence_first_minute(
@@ -9355,19 +7172,29 @@ fn cron_search_days(
 fn cron_values(values: CronSelection) -> List(Int) {
   case values {
     SelectedCronValues(values) -> values
-    AnyCronValue(min, max) -> cron_validator_inclusive_range(min, max)
+    AnyCronValue(min, max) -> int_range(min, max)
   }
 }
 
-fn cron_day_matches(plan: CronPlan, candidate: DateTime) -> Bool {
-  cron_evaluator_matches_day(
-    plan,
-    cron_evaluator_int_set_contains(plan.day_of_month, candidate.date.day),
+fn cron_day_matches(plan: CronPlan, date: calendar.Date) -> Bool {
+  let day_of_month_matches =
+    cron_evaluator_int_set_contains(plan.day_of_month, date.day)
+  let day_of_week_matches =
     cron_evaluator_int_set_contains(
       plan.day_of_week,
-      internal_calendar_day_of_week_number(candidate),
-    ),
-  )
+      internal_calendar_day_of_week_number(date),
+    )
+  case plan.day_of_month, plan.day_of_week {
+    SelectedCronValues(_), SelectedCronValues(_) ->
+      day_of_month_matches || day_of_week_matches
+    // A wildcard contains every day, so only the restricted field decides.
+    AnyCronValue(..), _ | SelectedCronValues(_), AnyCronValue(..) ->
+      day_of_month_matches && day_of_week_matches
+  }
+}
+
+fn cron_month_matches(plan: CronPlan, date: calendar.Date) -> Bool {
+  cron_evaluator_int_set_contains(plan.month, calendar.month_to_int(date.month))
 }
 
 type SearchProgress {
@@ -9391,14 +7218,51 @@ fn recurrence_inspect_period(
   case empty_periods >= cycle || recurrence_after_until(plan, start) {
     True -> Ok(SearchFinished(None, budget))
     False -> {
-      recurrence_scan_active_period(
+      // A virtual period may start just before the minimum representable year.
+      // Only its candidates need materializing; future periods above the
+      // maximum have no representable candidate, and must report an explicit
+      // failure.
+      let #(target, _) = boundary_position(boundary)
+      use Nil <- result.try(case civil_position_compare(start, target) {
+        Gt -> civil_datetime(start) |> result.replace(Nil)
+        Lt | Eq -> Ok(Nil)
+      })
+      let #(end, ends_at_until) = recurrence_period_end(plan, start)
+      use scan <- result.try(recurrence_scan_period(
         plan,
         boundary,
         start,
+        end,
+        CivilPosition(..start, second: 0),
+        False,
+        budget,
+      ))
+      recurrence_after_scan(
+        plan,
+        start,
         empty_periods,
         cycle,
-        budget,
+        ends_at_until,
+        scan,
       )
+    }
+  }
+}
+
+// The exclusive end of the period, and whether UNTIL cuts it short.
+fn recurrence_period_end(
+  plan: RecurrencePlan,
+  start: CivilPosition,
+) -> #(CivilPosition, Bool) {
+  let end = civil_shift_period(start, plan.frequency, 1)
+  case recurrence_until_position(plan) {
+    None -> #(end, False)
+    Some(limit) -> {
+      let after_limit = civil_position_add_seconds(limit, 1)
+      case civil_position_compare(after_limit, end) {
+        Lt | Eq -> #(after_limit, True)
+        Gt -> #(end, False)
+      }
     }
   }
 }
@@ -9413,9 +7277,43 @@ fn cron_inspect_day(
   case empty_days >= 146_097 {
     True -> Ok(SearchFinished(None, budget))
     False -> {
-      cron_search_active_day(plan, boundary, day, empty_days, budget)
+      use DateTime(date:, ..) <- result.try(civil_datetime(day))
+      use budget <- result.try(search_spend(budget))
+      case cron_month_matches(plan, date), cron_day_matches(plan, date) {
+        True, True -> cron_search_time(plan, boundary, day, budget)
+        True, False ->
+          cron_skip_to(
+            day,
+            civil_add_days_to_position(day, 1),
+            empty_days,
+            budget,
+          )
+        False, _ ->
+          cron_skip_to(day, cron_next_month_start(day), empty_days, budget)
+      }
     }
   }
+}
+
+fn cron_skip_to(
+  day: CivilPosition,
+  next: CivilPosition,
+  empty_days: Int,
+  budget: SearchBudget,
+) -> Result(SearchProgress, ScheduleError) {
+  use budget <- result.map(search_spend(budget))
+  let skipped = { next.era - day.era } * 146_097 + next.day - day.day
+  SearchContinue(next, empty_days + skipped, budget)
+}
+
+fn cron_next_month_start(day: CivilPosition) -> CivilPosition {
+  let date = civil_cycle_date(day)
+  civil_position_month_start(
+    day.era,
+    date.year,
+    calendar.month_to_int(date.month),
+  )
+  |> civil_shift_period(Monthly, 1)
 }
 
 fn recurrence_inspect_day(
@@ -9427,29 +7325,33 @@ fn recurrence_inspect_day(
   has_candidate: Bool,
   budget: SearchBudget,
 ) -> Result(ScanProgress, ScheduleError) {
-  case civil_position_compare(day, end) != Lt {
-    True -> Ok(ScanFinished(PeriodScan(None, !has_candidate, budget)))
-    False -> {
-      recurrence_scan_active_day(
-        plan,
-        boundary,
-        start,
-        end,
-        day,
-        has_candidate,
-        budget,
-      )
+  case civil_position_compare(day, end) {
+    Eq | Gt -> Ok(ScanFinished(PeriodEmpty(!has_candidate, budget)))
+    Lt -> {
+      use budget <- result.try(search_spend(budget))
+      let low = case day.era == start.era && day.day == start.day {
+        True -> start.second
+        False -> 0
+      }
+      let high = case day.era == end.era && day.day == end.day {
+        True -> end.second
+        False -> 86_400
+      }
+      let first = case
+        rrule_evaluator_day_matches(plan, civil_cycle_date(day))
+      {
+        True -> recurrence_first_allowed_time(plan, low, high)
+        False -> None
+      }
+      case first {
+        Some(first) ->
+          recurrence_compare_time(plan, boundary, day, low, high, first, budget)
+        None -> {
+          let next_day = civil_add_days_to_position(day, 1)
+          Ok(ScanContinue(next_day, has_candidate, budget))
+        }
+      }
     }
-  }
-}
-
-fn rrule_validate_integer(
-  part: RulePart,
-  value: Int,
-) -> Result(Nil, RruleValidationError) {
-  case civil_integer_is_exact(value) {
-    True -> Ok(Nil)
-    False -> Error(RruleIntegerOutOfRange(part, value))
   }
 }
 
@@ -9528,15 +7430,6 @@ fn ical_admit_date(
   }
 }
 
-fn ical_emitter_render_dt_values(
-  form: PropertyForm,
-  name: String,
-  values: List(DateTime),
-  tzid: Option(String),
-) -> IcalEmission {
-  IcalDateLine(form, name, values, tzid)
-}
-
 fn ical_wire_year(year: Int) -> String {
   case year < 0 {
     True -> "-" <> string.pad_start(int.to_string(0 - year), 3, "0")
@@ -9548,47 +7441,30 @@ fn ical_repeated_values(
   props: List(IcalRawProperty),
   name: String,
 ) -> List(#(String, PropertyForm)) {
-  list.fold(props, [], fn(values, property) {
-    case property.name == name {
-      False -> values
-      True -> [
-        #(
-          property.raw_value,
-          PropertyForm(
-            ..ical_validator_utc_form,
-            parameters: property.parameters,
-          ),
-        ),
-        ..values
-      ]
-    }
+  props
+  |> list.filter(fn(prop) { prop.name == name })
+  |> list.map(fn(prop) {
+    #(
+      prop.raw_value,
+      PropertyForm(..ical_validator_utc_form, parameters: prop.parameters),
+    )
   })
+  |> list.reverse
 }
 
 fn ical_repeated_parsed(
   props: List(IcalRawProperty),
   name: String,
   parse: fn(String) -> Result(List(a), IcalError),
-  values: List(#(a, PropertyForm)),
 ) -> Result(List(#(a, PropertyForm)), IcalError) {
-  case props {
-    [] -> Ok(values)
-    [property, ..rest] if property.name != name ->
-      ical_repeated_parsed(rest, name, parse, values)
-    [property, ..rest] ->
-      case ical_parse_repeated_property(property, parse) {
-        Error(error) -> Error(error)
-        Ok(pairs) -> {
-          let values =
-            list.fold(pairs, values, fn(values, pair) { [pair, ..values] })
-          ical_repeated_parsed(rest, name, parse, values)
-        }
-      }
-  }
+  props
+  |> list.filter(fn(prop) { prop.name == name })
+  |> list.try_map(ical_parse_repeated_property(_, parse))
+  |> result.map(fn(pairs) { pairs |> list.flatten |> list.reverse })
 }
 
-fn ical_repeated_in_order(values: List(#(a, PropertyForm))) -> List(a) {
-  values |> list.reverse |> list.map(fn(pair) { pair.0 })
+fn ical_repeated_in_order(values_rev: List(#(a, form))) -> List(a) {
+  values_rev |> list.reverse |> list.map(fn(pair) { pair.0 })
 }
 
 fn ical_timezone_rule_form(
@@ -9603,54 +7479,6 @@ fn ical_timezone_rule_form(
         ical_validator_value_form("DTSTART", start.parameters, start.raw_value),
       )
     None -> forms
-  }
-}
-
-fn cron_parse_step_range(
-  field: CronField,
-  base: String,
-  min: Int,
-  max: Int,
-  aliases: CronAliases,
-) -> Result(CronStepBase, CronValidationError) {
-  case string.split(base, "-") {
-    [start_text, end_text] if start_text != "" && end_text != "" -> {
-      use start <- result.try(cron_validator_parse_value(
-        field,
-        start_text,
-        min,
-        max,
-        aliases,
-      ))
-      use end <- result.try(cron_validator_parse_value(
-        field,
-        end_text,
-        min,
-        max,
-        aliases,
-      ))
-      case start <= end {
-        True -> Ok(CronStepRange(start, end))
-        False -> Error(CronInvalidRange(field, base))
-      }
-    }
-    _ -> Error(CronInvalidRange(field, base))
-  }
-}
-
-fn rrule_weekday_ordinal(
-  prefix: String,
-  weekday: calendar.DayOfWeek,
-) -> Result(WeekdaySpecifier, Nil) {
-  case prefix {
-    "" -> Ok(EveryWeekday(weekday))
-    _ -> {
-      use ordinal <- result.try(int.parse(prefix))
-      case ordinal == 0 {
-        True -> Error(Nil)
-        False -> Ok(NthWeekday(ordinal, weekday))
-      }
-    }
   }
 }
 
@@ -9682,7 +7510,7 @@ fn recurrence_matches(
 
   case
     internal_calendar_less_than(raw, plan.anchor)
-    || !rrule_evaluator_within_until(plan.end_condition, raw)
+    || recurrence_after_until(plan, civil_position(raw))
     || !rrule_evaluator_base_match(plan, raw)
   {
     True -> Ok(False)
@@ -9739,45 +7567,6 @@ fn recurrence_step(
   }
 }
 
-fn recurrence_scan_active_period(
-  plan: RecurrencePlan,
-  boundary: Boundary,
-  start: CivilPosition,
-  empty_periods: Int,
-  cycle: Int,
-  budget: SearchBudget,
-) -> Result(SearchProgress, ScheduleError) {
-  // A virtual period may start just before the minimum representable year.
-  // Only its candidates need materializing; future periods above the maximum
-  // have no representable candidate, and must report an explicit failure.
-  let #(target, _) = boundary_position(boundary)
-  use _ <- result.try(case civil_position_compare(start, target) == Gt {
-    True -> civil_datetime(start) |> result.map(fn(_) { Nil })
-    False -> Ok(Nil)
-  })
-  let end = civil_shift_period(start, plan.frequency, 1)
-  let #(end, ends_at_until) = case recurrence_until_position(plan) {
-    None -> #(end, False)
-    Some(limit) -> {
-      let after_limit = civil_position_add_seconds(limit, 1)
-      case civil_position_compare(after_limit, end) != Gt {
-        True -> #(after_limit, True)
-        False -> #(end, False)
-      }
-    }
-  }
-  use scan <- result.try(recurrence_scan_period(
-    plan,
-    boundary,
-    start,
-    end,
-    CivilPosition(..start, second: 0),
-    False,
-    budget,
-  ))
-  recurrence_after_scan(plan, start, empty_periods, cycle, ends_at_until, scan)
-}
-
 fn recurrence_after_scan(
   plan: RecurrencePlan,
   start: CivilPosition,
@@ -9786,69 +7575,24 @@ fn recurrence_after_scan(
   ends_at_until: Bool,
   scan: PeriodScan,
 ) -> Result(SearchProgress, ScheduleError) {
-  case scan.found {
-    Some(found) -> {
+  case scan {
+    PeriodFound(found, budget) -> {
       use value <- result.try(civil_datetime(found))
-      Ok(SearchFinished(Some(value), scan.budget))
+      Ok(SearchFinished(Some(value), budget))
     }
-    None -> {
-      let empty_periods = case scan.whole_empty {
+    PeriodEmpty(whole_empty:, budget:) -> {
+      let empty_periods = case whole_empty {
         True -> empty_periods + 1
         False -> 0
       }
       case ends_at_until || empty_periods >= cycle {
-        True -> Ok(SearchFinished(None, scan.budget))
+        True -> Ok(SearchFinished(None, budget))
         False -> {
-          use budget <- result.try(search_spend(scan.budget))
+          use budget <- result.try(search_spend(budget))
           let #(next, periods) = recurrence_next_period(plan, start)
           Ok(SearchContinue(next, empty_periods + periods - 1, budget))
         }
       }
-    }
-  }
-}
-
-fn cron_search_active_day(
-  plan: CronPlan,
-  boundary: Boundary,
-  day: CivilPosition,
-  empty_days: Int,
-  budget: SearchBudget,
-) -> Result(SearchProgress, ScheduleError) {
-  use date <- result.try(civil_datetime(day))
-  use budget <- result.try(search_spend(budget))
-  let matches =
-    cron_evaluator_int_set_contains(
-      plan.month,
-      calendar.month_to_int(date.date.month),
-    )
-    && cron_day_matches(plan, date)
-  case matches {
-    True -> {
-      cron_search_time(plan, boundary, day, budget)
-    }
-    False -> {
-      use budget <- result.try(search_spend(budget))
-      let next = case
-        cron_evaluator_int_set_contains(
-          plan.month,
-          calendar.month_to_int(date.date.month),
-        )
-      {
-        True -> civil_add_days_to_position(day, 1)
-        False ->
-          civil_shift_period(
-            civil_position_month_start(
-              day.era,
-              civil_year_in_era(day.day, 0, 399),
-              calendar.month_to_int(date.date.month),
-            ),
-            Monthly,
-            1,
-          )
-      }
-      let skipped = { next.era - day.era } * 146_097 + next.day - day.day
-      Ok(SearchContinue(next, empty_days + skipped, budget))
     }
   }
 }
@@ -9892,62 +7636,6 @@ fn cron_search_time(
   }
 }
 
-fn recurrence_scan_active_day(
-  plan: RecurrencePlan,
-  boundary: Boundary,
-  start: CivilPosition,
-  end: CivilPosition,
-  day: CivilPosition,
-  has_candidate: Bool,
-  budget: SearchBudget,
-) -> Result(ScanProgress, ScheduleError) {
-  use budget <- result.try(search_spend(budget))
-  let date = civil_cycle_date(day)
-  case rrule_evaluator_day_matches(plan, date) {
-    False ->
-      Ok(ScanContinue(civil_add_days_to_position(day, 1), has_candidate, budget))
-    True -> {
-      recurrence_scan_times(
-        plan,
-        boundary,
-        start,
-        end,
-        day,
-        has_candidate,
-        budget,
-      )
-    }
-  }
-}
-
-fn recurrence_scan_times(
-  plan: RecurrencePlan,
-  boundary: Boundary,
-  start: CivilPosition,
-  end: CivilPosition,
-  day: CivilPosition,
-  has_candidate: Bool,
-  budget: SearchBudget,
-) -> Result(ScanProgress, ScheduleError) {
-  let low = case day.era == start.era && day.day == start.day {
-    True -> start.second
-    False -> 0
-  }
-  let high = case day.era == end.era && day.day == end.day {
-    True -> end.second
-    False -> 86_400
-  }
-  case
-    recurrence_first_time(plan.by_hour, plan.by_minute, plan.seconds, low, high)
-  {
-    None ->
-      Ok(ScanContinue(civil_add_days_to_position(day, 1), has_candidate, budget))
-    Some(first) -> {
-      recurrence_compare_time(plan, boundary, day, low, high, first, budget)
-    }
-  }
-}
-
 fn recurrence_compare_time(
   plan: RecurrencePlan,
   boundary: Boundary,
@@ -9961,39 +7649,25 @@ fn recurrence_compare_time(
   let first = CivilPosition(..day, second: first)
   let anchor = civil_position(plan.anchor)
   let #(target, exclusive) = boundary_position(boundary)
-  let target = case civil_position_compare(target, anchor) {
-    Lt -> anchor
-    Eq | Gt ->
-      civil_position_add_seconds(target, case exclusive {
-        True -> 1
-        False -> 0
-      })
+  let target = case civil_position_compare(target, anchor), exclusive {
+    Lt, _ -> anchor
+    Eq, True | Gt, True -> civil_position_add_seconds(target, 1)
+    Eq, False | Gt, False -> target
   }
-  case civil_position_compare(first, target) != Lt {
-    True -> Ok(ScanFinished(PeriodScan(Some(first), False, budget)))
-    False -> {
+  case civil_position_compare(first, target) {
+    Eq | Gt -> Ok(ScanFinished(PeriodFound(first, budget)))
+    Lt -> {
       let next_day = civil_add_days_to_position(day, 1)
-      let eligible = case civil_position_compare(target, next_day) != Lt {
-        True -> None
-        False ->
-          recurrence_first_time(
-            plan.by_hour,
-            plan.by_minute,
-            plan.seconds,
-            int.max(low, target.second),
-            high,
-          )
+      let eligible = case civil_position_compare(target, next_day) {
+        Eq | Gt -> None
+        Lt ->
+          recurrence_first_allowed_time(plan, int.max(low, target.second), high)
       }
       case eligible {
         Some(second) -> {
-          use budget <- result.try(search_spend(budget))
-          Ok(
-            ScanFinished(PeriodScan(
-              Some(CivilPosition(..day, second: second)),
-              False,
-              budget,
-            )),
-          )
+          use budget <- result.map(search_spend(budget))
+          let found = CivilPosition(..day, second:)
+          ScanFinished(PeriodFound(found, budget))
         }
         None -> Ok(ScanContinue(next_day, True, budget))
       }
@@ -10080,13 +7754,7 @@ fn recurrence_next_period(
           plan,
           civil_position_add_seconds(start, unit),
         )
-      let gap =
-        { bound.era - start.era }
-        * 12_622_780_800
-        + { bound.day - start.day }
-        * 86_400
-        + bound.second
-        - start.second
+      let gap = civil_seconds_between(start, bound)
       { gap - unit } / { plan.interval * unit } + 1
     }
     _ -> 1
@@ -10100,22 +7768,13 @@ fn recurrence_candidate_bound(
   plan: RecurrencePlan,
   from: CivilPosition,
 ) -> CivilPosition {
-  let next_day = CivilPosition(..civil_add_days_to_position(from, 1), second: 0)
-  case rrule_evaluator_day_matches(plan, civil_cycle_date(from)) {
-    False -> next_day
-    True ->
-      case
-        recurrence_first_time(
-          plan.by_hour,
-          plan.by_minute,
-          plan.seconds,
-          from.second,
-          86_400,
-        )
-      {
-        Some(second) -> CivilPosition(..from, second: second)
-        None -> next_day
-      }
+  let allowed = case rrule_evaluator_day_matches(plan, civil_cycle_date(from)) {
+    True -> recurrence_first_allowed_time(plan, from.second, 86_400)
+    False -> None
+  }
+  case allowed {
+    Some(second) -> CivilPosition(..from, second:)
+    None -> CivilPosition(..civil_add_days_to_position(from, 1), second: 0)
   }
 }
 
@@ -10133,13 +7792,7 @@ fn recurrence_time_reachable(
     None -> True
     Some(unit) -> {
       let phase = recurrence_gcd(86_400, interval % { 86_400 / unit } * unit)
-      let anchor_second =
-        anchor.time.hours
-        * 3600
-        + anchor.time.minutes
-        * 60
-        + anchor.time.seconds
-      let first = anchor_second / unit * unit
+      let first = civil_second_of_day(anchor.time) / unit * unit
       let in_phase = fn(at) {
         civil_divmod(at / unit * unit - first, phase).1 == 0
       }
