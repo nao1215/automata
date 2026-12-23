@@ -1615,3 +1615,81 @@ pub fn categories_split_only_at_unescaped_commas_test() {
   assert categories("\\\\\\\\,\\n") == ["\\\\", "\n"]
   assert categories("") == [""]
 }
+
+fn parse_error(name: String, raw: String) -> Result(Nil, a.IcalError) {
+  a.ical_parse(wrap_event([name <> ":" <> raw])) |> result.replace(Nil)
+}
+
+pub fn dates_reject_signs_inside_fields_test() {
+  // RFC 5545 3.3.4, 3.3.5 and 3.3.12: every field is written with digits only.
+  let dates = [
+    "2026+1+1", "2026-1-1", "2026+101", "202601+1", "202601-1", "202612-0",
+    "20260101T+90000", "20260101T-00000", "20260101T09+100", "20260101T09-000",
+    "20260101T0900+1", "20260101T0900-0", "20260101T-0-0-0Z", "20260101T+1+1+1Z",
+    "-001+1+1", "+001-1-1", "--010101", "++010101", "-+010101", "+-010101",
+  ]
+  list.each(dates, fn(raw) {
+    list.each(
+      ["DTSTART", "DTEND", "CREATED", "LAST-MODIFIED", "RDATE", "EXDATE"],
+      fn(name) {
+        assert parse_error(name, raw)
+          == Error(a.IcalInvalidDateTime(name: name, raw: raw))
+      },
+    )
+  })
+  assert parse_error("RDATE", "20260101,2026+1+1,20260103")
+    == Error(a.IcalInvalidDateTime(name: "RDATE", raw: "2026+1+1"))
+}
+
+pub fn dates_in_every_component_reject_signs_inside_fields_test() {
+  list.each(
+    [
+      #("VTODO", "DUE"),
+      #("VTODO", "COMPLETED"),
+      #("VJOURNAL", "DTSTART"),
+      #("VFREEBUSY", "DTEND"),
+    ],
+    fn(row) {
+      let #(kind, name) = row
+      let input =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:p\r\nBEGIN:"
+        <> kind
+        <> "\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+        <> name
+        <> ":2026-1-1T000000\r\nEND:"
+        <> kind
+        <> "\r\nEND:VCALENDAR\r\n"
+      assert a.ical_parse(input)
+        == Error(a.IcalInvalidDateTime(name: name, raw: "2026-1-1T000000"))
+    },
+  )
+}
+
+pub fn dates_reject_characters_other_than_digits_test() {
+  list.each(
+    [
+      "2026010", "202601011", "2026 101", "2026010a", "", "Z", "T", "20260101T",
+      "20260101TZ", "20260101ZZ", "20260101T000000ZZ", "20260101T000000T",
+      "20260101T00000", "20260101T0000000", "2026010\u{0661}",
+      "20260101\u{0600}Z", "20260101\u{0301}", "20260101T000000Z\u{0301}",
+    ],
+    fn(raw) {
+      assert parse_error("DTSTART", raw)
+        == Error(a.IcalInvalidDateTime(name: "DTSTART", raw: raw))
+      assert parse_error("EXDATE", raw)
+        == Error(a.IcalInvalidDateTime(name: "EXDATE", raw: raw))
+    },
+  )
+}
+
+pub fn dates_keep_signed_four_character_years_test() {
+  // The encoder writes the years -999 to -1 this way.
+  list.each([#("-999", -999), #("-001", -1), #("+001", 1)], fn(row) {
+    let #(text, year) = row
+    let date = calendar.Date(year, calendar.December, 31)
+    assert parse_dtstart(text <> "1231")
+      == Ok([Some(a.DateTime(date, calendar.TimeOfDay(0, 0, 0, 0)))])
+    assert parse_dtstart(text <> "1231T235958Z")
+      == Ok([Some(a.DateTime(date, calendar.TimeOfDay(23, 59, 58, 0)))])
+  })
+}

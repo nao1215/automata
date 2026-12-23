@@ -3090,14 +3090,9 @@ fn rrule_validator_parse_fixed_int(
 // Parse one or more ASCII digits. int.parse alone also accepts a sign, which
 // cron fields, RRULE counts, and date-time digits do not allow.
 fn parse_digits(text: String) -> Result(Int, Nil) {
-  case
-    text != ""
-    && list.all(string.to_graphemes(text), fn(digit) {
-      string.contains("0123456789", digit)
-    })
-  {
-    True -> int.parse(text)
-    False -> Error(Nil)
+  case text {
+    "+" <> _ | "-" <> _ -> Error(Nil)
+    _ -> int.parse(text)
   }
 }
 
@@ -4069,41 +4064,56 @@ fn ical_validator_parse_datetime(
   name: String,
   raw: String,
 ) -> Result(DateTime, IcalError) {
-  let stripped = case string.ends_with(raw, "Z") {
-    True -> string.drop_end(raw, 1)
-    False -> raw
+  let local = case text_split(raw, on: "Z") {
+    [local] | [local, ""] -> Ok(local)
+    _ -> Error(Nil)
   }
-  let #(date, time) =
-    string.split_once(stripped, "T")
-    |> result.unwrap(#(stripped, "000000"))
-  ical_validator_parse_dt_components(date, time)
-  |> result.replace_error(IcalInvalidDateTime(name: name, raw: raw))
+  let parsed = {
+    use local <- result.try(local)
+    case text_split(local, on: "T") {
+      [date] -> ical_validator_parse_dt_components(date, "000000")
+      [date, time] -> ical_validator_parse_dt_components(date, time)
+      _ -> Error(Nil)
+    }
+  }
+  result.replace_error(parsed, IcalInvalidDateTime(name: name, raw: raw))
 }
 
 fn ical_validator_parse_dt_components(
   date_text: String,
   time_text: String,
 ) -> Result(DateTime, Nil) {
-  case string.length(date_text) == 8 && string.length(time_text) == 6 {
+  // RFC 5545 allows digits only. The year may also be a sign and three digits,
+  // which is how the encoder writes the years before 0.
+  use date <- result.try(case date_text {
+    "-" <> digits | "+" <> digits -> ical_validator_fixed_digits(digits, 7)
+    _ -> ical_validator_fixed_digits(date_text, 8)
+  })
+  use time <- result.try(ical_validator_fixed_digits(time_text, 6))
+  use month <- result.try(calendar.month_from_int(date / 100 % 100))
+  let year = case date_text {
+    "-" <> _ -> 0 - date / 10_000
+    _ -> date / 10_000
+  }
+  let datetime =
+    DateTime(
+      calendar.Date(year, month, date % 100),
+      civil_time(
+        hour: time / 10_000,
+        minute: time / 100 % 100,
+        second: time % 100,
+      ),
+    )
+  case internal_calendar_is_valid_datetime(datetime) {
+    True -> Ok(datetime)
     False -> Error(Nil)
-    True -> {
-      use year <- result.try(int.parse(string.slice(date_text, 0, 4)))
-      use month <- result.try(int.parse(string.slice(date_text, 4, 2)))
-      use day <- result.try(int.parse(string.slice(date_text, 6, 2)))
-      use hour <- result.try(int.parse(string.slice(time_text, 0, 2)))
-      use minute <- result.try(int.parse(string.slice(time_text, 2, 2)))
-      use second <- result.try(int.parse(string.slice(time_text, 4, 2)))
-      use month <- result.try(calendar.month_from_int(month))
-      let datetime =
-        DateTime(
-          calendar.Date(year, month, day),
-          civil_time(hour: hour, minute: minute, second: second),
-        )
-      case internal_calendar_is_valid_datetime(datetime) {
-        True -> Ok(datetime)
-        False -> Error(Nil)
-      }
-    }
+  }
+}
+
+fn ical_validator_fixed_digits(text: String, count: Int) -> Result(Int, Nil) {
+  case string.length(text) == count {
+    True -> parse_digits(text)
+    False -> Error(Nil)
   }
 }
 
@@ -4123,7 +4133,8 @@ fn ical_validator_parse_datetime_list(
   name: String,
   raw: String,
 ) -> Result(List(DateTime), IcalError) {
-  string.split(raw, ",") |> list.try_map(ical_validator_parse_datetime(name, _))
+  text_split(raw, on: ",")
+  |> list.try_map(ical_validator_parse_datetime(name, _))
 }
 
 /// Read VERSION from the calendar.
@@ -7910,7 +7921,7 @@ fn ical_parse_repeated_property(
   use parsed <- result.try(parse(property.raw_value))
   let forms = case property.name {
     "RDATE" | "EXDATE" ->
-      string.split(property.raw_value, ",")
+      text_split(property.raw_value, on: ",")
       |> list.map(ical_validator_value_form(
         property.name,
         property.parameters,
