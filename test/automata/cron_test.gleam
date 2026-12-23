@@ -1094,3 +1094,21 @@ pub fn parse_splits_fields_before_combining_character_test() {
       day_of_week: "5",
     ))
 }
+
+pub fn validate_names_the_error_before_combining_character_test() {
+  // Both targets report the same error for a separator or a reserved letter
+  // that has a combining character after it.
+  assert validate_text("5/\u{0301} * * * *")
+    == Error(a.CronInvalidStep(field: a.CronMinute, value: "5/\u{0301}"))
+  assert validate_text("5-\u{0301} * * * *")
+    == Error(a.CronInvalidNumber(field: a.CronMinute, value: "\u{0301}"))
+  assert validate_text("5-\u{0301}/2 * * * *")
+    == Error(a.CronInvalidNumber(field: a.CronMinute, value: "\u{0301}"))
+  assert validate_text("5,\u{0301} * * * *")
+    == Error(a.CronInvalidNumber(field: a.CronMinute, value: "\u{0301}"))
+  list.each(["?", "L", "W", "#", "H"], fn(letter) {
+    let value = letter <> "\u{0301}"
+    assert validate_text(value <> " * * * *")
+      == Error(a.CronUnsupportedSyntax(field: a.CronMinute, value: value))
+  })
+}

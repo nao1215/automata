@@ -189,3 +189,14 @@ pub fn path_starts_with_longer_prefix_is_false_test() {
   assert !a.path_starts_with(path: ok("/var"), prefix: ok("/var/log"))
   assert !a.path_starts_with(path: ok("/"), prefix: ok("/var"))
 }
+
+pub fn normalize_splits_before_combining_character_test() {
+  // On Erlang the separator was missed, which also hid a dot segment.
+  let p = ok("/a//\u{0301}b\\\u{0301}c/")
+  assert a.path_to_string(path: p) == "/a/\u{0301}b/\u{0301}c"
+  assert a.path_segments(path: p) == ["a", "\u{0301}b", "\u{0301}c"]
+  assert a.path_normalize(path: "a/../\u{0301}b")
+    == Error(a.PathContainsDotSegment("a/../\u{0301}b", ".."))
+  assert a.path_normalize(path: "a\\..\\\u{0301}b")
+    == Error(a.PathContainsDotSegment("a\\..\\\u{0301}b", ".."))
+}

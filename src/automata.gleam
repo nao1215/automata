@@ -1007,7 +1007,10 @@ pub opaque type NormalizedPath {
 pub fn path_normalize(
   path path: String,
 ) -> Result(NormalizedPath, FilesystemError) {
-  let unified = string.replace(path, "\\", "/")
+  let unified = case text_contains(path, "\\") {
+    True -> text_replace(path, each: "\\", with: "/")
+    False -> path
+  }
   let is_unc =
     string.starts_with(unified, "//") && !string.starts_with(unified, "///")
   case path == "", string.contains(path, "\u{0000}"), is_unc {
@@ -1016,7 +1019,7 @@ pub fn path_normalize(
     False, False, True -> Error(UncPathNotSupported(path: path))
     False, False, False -> {
       let segments =
-        string.split(unified, "/") |> list.filter(fn(s) { s != "" })
+        text_split(unified, on: "/") |> list.filter(fn(s) { s != "" })
       case filesystem_path_validate_segments(path, segments) {
         Ok(Nil) -> Ok(filesystem_path_build(unified, segments))
         Error(error) -> Error(error)
@@ -1622,7 +1625,7 @@ fn cron_validator_parse_items(
   }
 }
 
-// The separators in cron, RRULE, and iCalendar text are single ASCII
+// The separators in cron, RRULE, iCalendar, and path text are ASCII
 // characters. On Erlang the functions in gleam/string compare whole graphemes,
 // so they miss a separator that has a combining character next to it. The
 // `text_*` functions compare code points on both targets.
@@ -1723,9 +1726,9 @@ fn cron_validator_parse_item(
   rule: CronFieldRule,
   part: String,
 ) -> Result(CronItem, CronValidationError) {
-  case string.contains(part, contain: "/") {
+  case text_contains(part, "/") {
     False ->
-      case string.contains(part, contain: "-") {
+      case text_contains(part, "-") {
         False ->
           case cron_validator_parse_value(rule, part) {
             Ok(value) -> Ok(CronExact(value))
@@ -1737,7 +1740,7 @@ fn cron_validator_parse_item(
         }
       }
     True ->
-      case string.split(part, on: "/") {
+      case text_split(part, on: "/") {
         [base, step_text] if base != "" && step_text != "" ->
           case parse_digits(step_text) {
             Error(Nil) -> Error(CronInvalidStep(rule.field, part))
@@ -1756,7 +1759,7 @@ fn cron_validator_parse_step_base(
   rule: CronFieldRule,
   text: String,
 ) -> Result(CronStepBase, CronValidationError) {
-  case text == "*", string.contains(text, contain: "-") {
+  case text == "*", text_contains(text, "-") {
     True, _ -> Ok(CronStepAny)
     False, False ->
       cron_validator_parse_value(rule, text) |> result.map(CronStepExact)
@@ -1772,7 +1775,7 @@ fn cron_validator_parse_range(
   rule: CronFieldRule,
   text: String,
 ) -> Result(#(Int, Int), CronValidationError) {
-  case string.split(text, on: "-") {
+  case text_split(text, on: "-") {
     [start_text, end_text] if start_text != "" && end_text != "" -> {
       use start <- result.try(cron_validator_parse_value(rule, start_text))
       use end <- result.try(cron_validator_parse_value(rule, end_text))
@@ -1812,11 +1815,11 @@ fn cron_validator_value_error(
 }
 
 fn cron_validator_has_reserved_quartz_syntax(value: String) -> Bool {
-  string.contains(value, contain: "?")
-  || string.contains(value, contain: "L")
-  || string.contains(value, contain: "W")
-  || string.contains(value, contain: "#")
-  || string.contains(value, contain: "H")
+  text_contains(value, "?")
+  || text_contains(value, "L")
+  || text_contains(value, "W")
+  || text_contains(value, "#")
+  || text_contains(value, "H")
 }
 
 fn cron_validator_ensure_range(
