@@ -1465,3 +1465,153 @@ pub fn unfold_removes_one_space_or_tab_before_combining_character_test() {
     assert a.ical_event_summary(event) == Some("e\u{0301}  x")
   })
 }
+
+// U+0301 attaches to the character before it and U+0600 to the one after it,
+// so next to a separator they form a single grapheme with it.
+const joining_characters = ["\u{0301}", "\u{200D}", "\u{FE0F}", "\u{0600}"]
+
+pub fn text_with_joining_character_next_to_separator_round_trips_test() {
+  list.each(joining_characters, fn(mark) {
+    list.each(["", ",", ";", "\\", "\n", ":", "\"", "=", "a"], fn(separator) {
+      let text = mark <> separator <> mark <> "z" <> separator <> mark
+      let event =
+        a.ical_new_event(
+          uid: text |> string.replace("\n", ""),
+          dtstamp: stamp(),
+        )
+        |> a.ical_with_summary(text)
+        |> a.ical_with_description(text)
+        |> a.ical_with_location(text)
+        |> a.ical_add_category(text)
+        |> a.ical_add_category("plain")
+        |> a.ical_add_category(text)
+      let wire =
+        encode_calendar(a.ical_add_event(
+          a.ical_new_calendar(version: "2.0", prod_id: "p"),
+          event,
+        ))
+      let assert Ok(cal) = a.ical_parse(wire)
+      let assert [parsed] = a.ical_events(cal)
+      assert a.ical_event_uid(parsed) == a.ical_event_uid(event)
+      assert a.ical_event_summary(parsed) == Some(text)
+      assert a.ical_event_description(parsed) == Some(text)
+      assert a.ical_event_location(parsed) == Some(text)
+      assert a.ical_event_categories(parsed) == [text, "plain", text]
+    })
+  })
+}
+
+pub fn escape_puts_backslash_before_joining_character_test() {
+  assert old_ical_emitter_escape_text("a,\u{0301};\u{0301}\\\u{0301}\n\u{0301}")
+    == "a\\,\u{0301}\\;\u{0301}\\\\\u{0301}\\n\u{0301}"
+}
+
+pub fn parameter_with_joining_character_round_trips_test() {
+  list.each(joining_characters, fn(mark) {
+    list.each(["", ":", ";", ",", "=", "a"], fn(separator) {
+      let tzid = mark <> separator <> mark
+      let event =
+        a.ical_new_event(uid: "u", dtstamp: stamp())
+        |> a.ical_with_dtstart(stamp())
+        |> a.ical_with_dtstart_tzid(tzid)
+      let wire =
+        encode_calendar(a.ical_add_event(
+          a.ical_new_calendar(version: "2.0", prod_id: "p"),
+          event,
+        ))
+      let assert Ok(cal) = a.ical_parse(wire)
+      let assert [parsed] = a.ical_events(cal)
+      assert a.ical_event_dtstart_tzid(parsed) == Some(tzid)
+    })
+  })
+}
+
+pub fn quoted_parameter_list_with_joining_character_test() {
+  let line =
+    "ATTENDEE;MEMBER=\"\u{0301}a:b\u{0600}\",\"\u{0301}\",\u{0301};CN=\u{0301}:\u{0301}x"
+  let assert Ok(raw) = a.ical_parse_raw(wrap_event([line]))
+  let assert [component] = raw.components
+  let assert Ok(property) = list.last(component.properties)
+  assert property.name == "ATTENDEE"
+  assert property.parameters
+    == [
+      a.IcalParameter("MEMBER", "\u{0301}a:b\u{0600}"),
+      a.IcalParameter("MEMBER", "\u{0301}"),
+      a.IcalParameter("MEMBER", "\u{0301}"),
+      a.IcalParameter("CN", "\u{0301}"),
+    ]
+  assert property.raw_value == "\u{0301}x"
+  let assert Ok(cal) = a.ical_validate(raw)
+  let assert Ok(again) = a.ical_parse(encode_calendar(cal))
+  assert again == cal
+}
+
+pub fn encode_rejects_dquote_before_joining_character_in_parameter_test() {
+  let event =
+    a.ical_new_event(uid: "u", dtstamp: stamp())
+    |> a.ical_with_dtstart(stamp())
+    |> a.ical_with_dtstart_tzid("A\"\u{0301}")
+  assert a.ical_new_calendar(version: "2.0", prod_id: "p")
+    |> a.ical_add_event(event)
+    |> a.ical_encode
+    == Error(a.IcalInvalidParameterValue("DTSTART", "TZID", "A\"\u{0301}"))
+}
+
+pub fn raw_text_with_joining_character_is_not_escaped_twice_test() {
+  list.each(["a\\,\u{0301}b", "\u{0301},\u{0301}", "a;\u{0301}b"], fn(text) {
+    let source =
+      "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:"
+      <> text
+      <> "\r\nX-CUSTOM:"
+      <> text
+      <> "\r\nEND:VCALENDAR\r\n"
+    let lines = encoded_lines(source)
+    assert starting_with(lines, "PRODID") == ["PRODID:" <> text]
+    assert starting_with(lines, "X-CUSTOM") == ["X-CUSTOM:" <> text]
+  })
+}
+
+pub fn rrule_with_joining_character_round_trips_test() {
+  let rule =
+    a.RawRRule([
+      a.RawRulePart(name: "\u{0301}FREQ", value: "\u{0301}DAILY"),
+      a.RawRulePart(name: "\u{0301}X", value: "\u{0301}"),
+    ])
+  let text = "\u{0301}FREQ=\u{0301}DAILY;\u{0301}X=\u{0301}"
+  assert a.rrule_parse_raw(input: text) == Ok(rule)
+  assert a.rrule_parse_raw(input: "rrule:" <> text) == Ok(rule)
+  let event =
+    a.ical_new_event(uid: "u", dtstamp: stamp()) |> a.ical_with_rrule(rule)
+  let wire =
+    encode_calendar(a.ical_add_event(
+      a.ical_new_calendar(version: "2.0", prod_id: "p"),
+      event,
+    ))
+  let assert Ok(cal) = a.ical_parse(wire)
+  let assert [parsed] = a.ical_events(cal)
+  assert a.ical_event_rrule(parsed) == Some(rule)
+}
+
+pub fn backslash_before_joining_character_is_an_invalid_escape_test() {
+  // RFC 5545 3.3.11: a backslash in TEXT is always written as "\\".
+  assert a.ical_parse(wrap_event(["SUMMARY:a\\\u{0301}"]))
+    == Error(a.IcalInvalidEscape(raw: "a\\\u{0301}"))
+  assert a.ical_parse(wrap_event(["SUMMARY:a\\"]))
+    == Error(a.IcalInvalidEscape(raw: "a\\"))
+  assert a.ical_parse(wrap_event(["CATEGORIES:ok,b\\x,c"]))
+    == Error(a.IcalInvalidEscape(raw: "b\\x"))
+}
+
+pub fn categories_split_only_at_unescaped_commas_test() {
+  let categories = fn(raw) {
+    let assert Ok(cal) = a.ical_parse(wrap_event(["CATEGORIES:" <> raw]))
+    let assert [event] = a.ical_events(cal)
+    a.ical_event_categories(event)
+  }
+  assert categories("a\\,b,c") == ["a,b", "c"]
+  assert categories("a\\\\,b") == ["a\\", "b"]
+  assert categories("a\\\\\\,b") == ["a\\,b"]
+  assert categories("\\,,\\,\\,,") == [",", ",,", ""]
+  assert categories("\\\\\\\\,\\n") == ["\\\\", "\n"]
+  assert categories("") == [""]
+}
