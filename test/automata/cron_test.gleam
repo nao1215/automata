@@ -1067,3 +1067,30 @@ pub fn step_from_day_of_week_seven_keeps_its_text_and_fires_test() {
     )
     == Ok(Some(vdt(2026, 5, 17, 9, 0, 0)))
 }
+
+pub fn parse_splits_fields_on_crlf_test() {
+  let expected =
+    Ok(a.RawCron(
+      minute: "1",
+      hour: "2",
+      day_of_month: "3",
+      month: "4",
+      day_of_week: "5",
+    ))
+  assert a.cron_parse_raw(input: "1\r\n2\r\n3\r\n4\r\n5") == expected
+  assert a.cron_parse_raw(input: "\r\n1 2 3 4 5\r\n") == expected
+  assert a.cron_parse_raw(input: "1 \r\n 2\t\r\n3\r\n\r\n4\n\r5") == expected
+  assert a.cron_parse_raw(input: "1 2 3 4\r\n")
+    == Error(a.CronParseInvalidFieldCount(expected: 5, actual: 4))
+}
+
+pub fn parse_splits_fields_before_combining_character_test() {
+  assert a.cron_parse_raw(input: "1 \u{0301} 3 4 5")
+    == Ok(a.RawCron(
+      minute: "1",
+      hour: "\u{0301}",
+      day_of_month: "3",
+      month: "4",
+      day_of_week: "5",
+    ))
+}

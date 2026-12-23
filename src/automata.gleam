@@ -2003,42 +2003,14 @@ fn cron_parser_parse_nickname(
   }
 }
 
+// Fields are separated by any run of spaces, tabs, and line endings.
 fn cron_parser_split_whitespace(input: String) -> List(String) {
   input
-  |> string.to_graphemes
-  |> list.fold(#([], ""), fn(acc, grapheme) {
-    let #(parts, current) = acc
-    case cron_parser_is_whitespace(grapheme) {
-      True ->
-        case current == "" {
-          True -> #(parts, "")
-          False -> #([current, ..parts], "")
-        }
-      False -> #(parts, current <> grapheme)
-    }
-  })
-  |> cron_parser_flush_split_parts
-}
-
-fn cron_parser_flush_split_parts(
-  parts: #(List(String), String),
-) -> List(String) {
-  let #(collected, current) = parts
-
-  case current == "" {
-    True -> list.reverse(collected)
-    False -> list.reverse([current, ..collected])
-  }
-}
-
-fn cron_parser_is_whitespace(grapheme: String) -> Bool {
-  case grapheme {
-    " " -> True
-    "\t" -> True
-    "\n" -> True
-    "\r" -> True
-    _ -> False
-  }
+  |> text_replace("\t", " ")
+  |> text_replace("\n", " ")
+  |> text_replace("\r", " ")
+  |> text_split(on: " ")
+  |> list.filter(fn(field) { field != "" })
 }
 
 fn cron_evaluator_matches(plan plan: CronPlan, at at: DateTime) -> Bool {

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ical_encode` rejects a parameter value with a quote before a combining character on Erlang too, and `ical_parse` rejects a lone backslash before a combining character as an invalid escape.
 - A cron day of week such as `7/2` starts at Sunday and equals `0/2`, as in croniter. It was accepted before but never fired.
 - `ical_parse` rejects signs inside a date or time, so `DTSTART:2026+1+1` is now an error. RFC 5545 allows digits only. A sign in front of a three-digit year such as `-0010101` is still accepted, because `ical_encode` writes years before 0 that way.
+- `cron_parse_raw` accepts CRLF between fields, as it already did for a single line feed or carriage return.
 
 ## [0.15.0] - 2026-11-23
 
