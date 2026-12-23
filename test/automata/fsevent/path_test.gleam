@@ -94,6 +94,13 @@ pub fn normalize_non_drive_letter_first_segment_is_relative_test() {
   a.path_is_absolute(path: p) |> should.equal(False)
 }
 
+pub fn normalize_first_segment_ending_in_colon_is_relative_test() {
+  // Only one letter followed by a colon is a drive. A longer name, or a
+  // colon alone, ends in a colon too and stays relative.
+  a.path_is_absolute(path: ok("ab:/temp")) |> should.equal(False)
+  a.path_is_absolute(path: ok(":/temp")) |> should.equal(False)
+}
+
 pub fn normalize_relative_path_is_not_absolute_test() {
   let p = ok("foo/bar")
   a.path_is_absolute(path: p) |> should.equal(False)

@@ -411,22 +411,29 @@ pub fn retry_decide(
       case ctx.policy {
         NoRetry -> GiveUp(reason: PolicyDisallowsRetry)
         Fixed(delay:, max_attempts:, jitter:) ->
-          retry_decide_transient(ctx, max_attempts, jitter, fn(_) {
-            Ok(retry_duration_milliseconds(duration: delay))
-          })
+          case ctx.attempt + 1 >= max_attempts {
+            True -> retry_exhausted(ctx, max_attempts)
+            False ->
+              retry_duration_milliseconds(duration: delay)
+              |> retry_after(ctx, _, jitter)
+          }
         Exponential(initial:, multiplier:, max_attempts:, jitter:) ->
-          retry_decide_transient(
+          retry_decide_exponential(
             ctx,
+            initial,
+            multiplier,
+            None,
             max_attempts,
             jitter,
-            retry_exponential_delay(initial, multiplier, None, _),
           )
         CappedExponential(initial:, multiplier:, cap:, max_attempts:, jitter:) ->
-          retry_decide_transient(
+          retry_decide_exponential(
             ctx,
+            initial,
+            multiplier,
+            Some(cap),
             max_attempts,
             jitter,
-            retry_exponential_delay(initial, multiplier, Some(cap), _),
           )
       }
   }
@@ -446,42 +453,43 @@ fn retry_validate_exponential_params(
   }
 }
 
-// `base_delay` receives the attempt that just failed, counted from one, and
-// returns milliseconds or an overflow.
-fn retry_decide_transient(
+fn retry_decide_exponential(
   context: RetryContext,
-  max_attempts: Int,
-  jitter: Jitter,
-  base_delay: fn(Int) -> Result(Int, Nil),
-) -> RetryDecision {
-  let attempt = context.attempt + 1
-  case attempt >= max_attempts {
-    True ->
-      GiveUp(reason: MaxAttemptsReached(attempts: attempt, limit: max_attempts))
-    False ->
-      case base_delay(attempt) {
-        Error(Nil) -> GiveUp(reason: DelayOverflow(at_attempt: attempt))
-        Ok(base_ms) -> {
-          let #(final_ms, next_prng) =
-            retry_apply_jitter(base_ms, jitter, context.prng)
-          retry_finish_decision(context, final_ms, attempt, next_prng)
-        }
-      }
-  }
-}
-
-fn retry_exponential_delay(
   initial: duration.Duration,
   multiplier: Int,
   cap: Option(duration.Duration),
-  attempt: Int,
-) -> Result(Int, Nil) {
-  retry_exponential_step(
-    retry_duration_milliseconds(duration: initial),
-    multiplier,
-    attempt - 1,
-    option.map(cap, retry_duration_milliseconds),
-  )
+  max_attempts: Int,
+  jitter: Jitter,
+) -> RetryDecision {
+  let attempt = context.attempt + 1
+  case attempt >= max_attempts {
+    True -> retry_exhausted(context, max_attempts)
+    False -> {
+      let initial_ms = retry_duration_milliseconds(duration: initial)
+      let cap_ms = case cap {
+        Some(cap) -> Some(retry_duration_milliseconds(duration: cap))
+        None -> None
+      }
+      case retry_exponential_step(initial_ms, multiplier, attempt - 1, cap_ms) {
+        Error(Nil) -> GiveUp(reason: DelayOverflow(at_attempt: attempt))
+        Ok(base_ms) -> retry_after(context, base_ms, jitter)
+      }
+    }
+  }
+}
+
+fn retry_exhausted(context: RetryContext, limit: Int) -> RetryDecision {
+  GiveUp(reason: MaxAttemptsReached(attempts: context.attempt + 1, limit:))
+}
+
+// Retry after `base_ms` with the policy's jitter applied.
+fn retry_after(
+  context: RetryContext,
+  base_ms: Int,
+  jitter: Jitter,
+) -> RetryDecision {
+  let #(final_ms, next_prng) = retry_apply_jitter(base_ms, jitter, context.prng)
+  retry_finish_decision(context, final_ms, context.attempt + 1, next_prng)
 }
 
 fn retry_exponential_step(
@@ -493,16 +501,19 @@ fn retry_exponential_step(
   case cap_ms {
     Some(cap) if current >= cap -> Ok(cap)
     Some(_) | None ->
-      case remaining_steps <= 0, current > max_safe_integer / multiplier {
-        True, _ -> Ok(current)
-        False, True -> option.to_result(cap_ms, Nil)
-        False, False ->
-          retry_exponential_step(
-            current * multiplier,
-            multiplier,
-            remaining_steps - 1,
-            cap_ms,
-          )
+      case remaining_steps <= 0 {
+        True -> Ok(current)
+        False ->
+          case current > max_safe_integer / multiplier {
+            True -> option.to_result(cap_ms, Nil)
+            False ->
+              retry_exponential_step(
+                current * multiplier,
+                multiplier,
+                remaining_steps - 1,
+                cap_ms,
+              )
+          }
       }
   }
 }
@@ -632,10 +643,17 @@ fn filesystem_diff_build_event_for(
   let base_ops = filesystem_diff_compare_entry(old: prev_entry, new: curr_entry)
   let #(ops, renamed_from) =
     filesystem_diff_apply_rename(key, base_ops, prev, curr_entry, renames)
-  let observed = set.intersection(ops, observing)
-  case option.or(curr_entry, prev_entry), set.is_empty(observed) {
-    Some(entry), False -> Ok(WatchEvent(entry.path, observed, renamed_from))
-    Some(_), True | None, _ -> Error(Nil)
+  // Most paths have not changed, so leave before building the intersection.
+  // `set.is_empty` compares whole sets on JavaScript, which `set.size` avoids.
+  case set.size(ops) == 0 {
+    True -> Error(Nil)
+    False -> {
+      let observed = set.intersection(ops, observing)
+      case option.or(curr_entry, prev_entry), set.size(observed) == 0 {
+        Some(entry), False -> Ok(WatchEvent(entry.path, observed, renamed_from))
+        Some(_), True | None, _ -> Error(Nil)
+      }
+    }
   }
 }
 
@@ -925,23 +943,22 @@ pub fn entry_file_id(entry entry: Entry) -> Option(String) {
 }
 
 fn filesystem_entry_validate(entry: Entry) -> Result(Entry, FilesystemError) {
-  use Nil <- result.try(filesystem_entry_validate_non_negative_bounded(
-    "size",
-    entry.size,
-  ))
-  use Nil <- result.try(filesystem_entry_validate_non_negative_bounded(
-    "mtime",
-    entry.mtime,
-  ))
-  use Nil <- result.try(filesystem_entry_validate_optional_string(
-    "content_hash",
-    entry.content_hash,
-  ))
-  use Nil <- result.map(filesystem_entry_validate_optional_string(
-    "file_id",
-    entry.file_id,
-  ))
-  entry
+  case
+    filesystem_entry_validate_non_negative_bounded("size", entry.size),
+    filesystem_entry_validate_non_negative_bounded("mtime", entry.mtime),
+    filesystem_entry_validate_optional_string(
+      "content_hash",
+      entry.content_hash,
+    ),
+    filesystem_entry_validate_optional_string("file_id", entry.file_id)
+  {
+    Ok(Nil), Ok(Nil), Ok(Nil), Ok(Nil) -> Ok(entry)
+    Error(error), _, _, _
+    | Ok(Nil), Error(error), _, _
+    | Ok(Nil), Ok(Nil), Error(error), _
+    | Ok(Nil), Ok(Nil), Ok(Nil), Error(error)
+    -> Error(error)
+  }
 }
 
 fn filesystem_entry_validate_non_negative_bounded(
@@ -1000,8 +1017,10 @@ pub fn path_normalize(
     False, False, False -> {
       let segments =
         string.split(unified, "/") |> list.filter(fn(s) { s != "" })
-      use Nil <- result.map(filesystem_path_validate_segments(path, segments))
-      filesystem_path_build(unified, segments)
+      case filesystem_path_validate_segments(path, segments) {
+        Ok(Nil) -> Ok(filesystem_path_build(unified, segments))
+        Error(error) -> Error(error)
+      }
     }
   }
 }
@@ -1048,20 +1067,27 @@ fn filesystem_path_validate_segments(
   original: String,
   segments: List(String),
 ) -> Result(Nil, FilesystemError) {
-  case list.find(segments, fn(s) { s == "." || s == ".." }) {
-    Ok(segment) -> Error(PathContainsDotSegment(path: original, segment:))
-    Error(Nil) -> Ok(Nil)
+  case segments {
+    [] -> Ok(Nil)
+    ["." as segment, ..] | [".." as segment, ..] ->
+      Error(PathContainsDotSegment(path: original, segment:))
+    [_, ..rest] -> filesystem_path_validate_segments(original, rest)
   }
 }
 
 fn filesystem_path_is_drive_letter(segment: String) -> Bool {
-  case string.to_graphemes(segment) {
-    [letter, ":"] ->
-      string.contains(
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-        letter,
-      )
-    _ -> False
+  // Most segments fail the suffix test, which spares them the grapheme split.
+  case string.ends_with(segment, ":") {
+    False -> False
+    True ->
+      case string.pop_grapheme(segment) {
+        Ok(#(letter, ":")) ->
+          string.contains(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            letter,
+          )
+        _ -> False
+      }
   }
 }
 
@@ -1186,7 +1212,10 @@ fn filesystem_snapshot_lookup_by_key(
   snapshot: Snapshot,
   key: String,
 ) -> Option(Entry) {
-  dict.get(snapshot.by_path, key) |> option.from_result
+  case dict.get(snapshot.by_path, key) {
+    Ok(entry) -> Some(entry)
+    Error(Nil) -> None
+  }
 }
 
 /// A filesystem event with a nonempty operation set.
@@ -1223,12 +1252,15 @@ pub fn filesystem_event(
   ops ops: Set(Op),
   renamed_from from: Option(NormalizedPath),
 ) -> Result(WatchEvent, FilesystemError) {
-  case set.is_empty(ops), from, set.contains(ops, Rename) {
-    True, _, _ -> Error(EmptyOps)
-    False, Some(_), False ->
+  let missing_rename = case from {
+    Some(_) -> !set.contains(ops, Rename)
+    None -> False
+  }
+  case set.size(ops) == 0, missing_rename {
+    True, _ -> Error(EmptyOps)
+    False, True ->
       Error(RenamedFromWithoutRenameOp(path: path_to_string(path: path)))
-    False, Some(_), True | False, None, _ ->
-      Ok(WatchEvent(path: path, ops: ops, renamed_from: from))
+    False, False -> Ok(WatchEvent(path: path, ops: ops, renamed_from: from))
   }
 }
 
@@ -1521,18 +1553,25 @@ fn cron_validator_check_step(
 
 /// Render the specification as a canonical five-field cron expression.
 pub fn cron_to_string(spec spec: Cron) -> String {
-  [spec.minute, spec.hour, spec.day_of_month, spec.month, spec.day_of_week]
-  |> list.map(cron_validator_selector_to_string)
-  |> string.join(with: " ")
+  cron_validator_selector_to_string(spec.minute)
+  <> " "
+  <> cron_validator_selector_to_string(spec.hour)
+  <> " "
+  <> cron_validator_selector_to_string(spec.day_of_month)
+  <> " "
+  <> cron_validator_selector_to_string(spec.month)
+  <> " "
+  <> cron_validator_selector_to_string(spec.day_of_week)
 }
 
 fn cron_validator_validate_semantics(
   spec: Cron,
 ) -> Result(Cron, CronValidationError) {
-  case
-    spec.day_of_week != CronAny
-    || cron_validator_schedule_possible(spec.day_of_month, spec.month)
-  {
+  let possible = case spec.day_of_week {
+    CronValues(_) -> True
+    CronAny -> cron_validator_schedule_possible(spec.day_of_month, spec.month)
+  }
+  case possible {
     True -> Ok(spec)
     False ->
       Error(CronImpossibleDate(
@@ -1560,14 +1599,26 @@ fn cron_validator_parse_selector(
 ) -> Result(CronSelector, CronValidationError) {
   case value {
     "*" -> Ok(CronAny)
-    _ -> {
-      use parts <- result.try(
-        split_nonempty(value, on: ",")
-        |> result.replace_error(CronInvalidList(field: rule.field, value: value)),
-      )
-      list.try_map(parts, cron_validator_parse_item(rule, _))
-      |> result.map(CronValues)
-    }
+    _ ->
+      case split_nonempty(value, on: ",") {
+        Ok(parts) -> cron_validator_parse_items(rule, parts, [])
+        Error(Nil) -> Error(CronInvalidList(field: rule.field, value: value))
+      }
+  }
+}
+
+fn cron_validator_parse_items(
+  rule: CronFieldRule,
+  parts: List(String),
+  acc: List(CronItem),
+) -> Result(CronSelector, CronValidationError) {
+  case parts {
+    [] -> Ok(CronValues(list.reverse(acc)))
+    [part, ..rest] ->
+      case cron_validator_parse_item(rule, part) {
+        Ok(item) -> cron_validator_parse_items(rule, rest, [item, ..acc])
+        Error(error) -> Error(error)
+      }
   }
 }
 
@@ -1577,7 +1628,7 @@ fn split_nonempty(
   on separator: String,
 ) -> Result(List(String), Nil) {
   let parts = string.split(text, on: separator)
-  case list.contains(parts, "") {
+  case list.any(parts, string.is_empty) {
     True -> Error(Nil)
     False -> Ok(parts)
   }
@@ -1587,24 +1638,32 @@ fn cron_validator_parse_item(
   rule: CronFieldRule,
   part: String,
 ) -> Result(CronItem, CronValidationError) {
-  case string.split(part, on: "/") {
-    [_] -> {
-      use base <- result.map(cron_validator_parse_base(rule, part))
-      case base {
-        #(start, Some(end)) -> CronRange(start, end)
-        #(value, None) -> CronExact(value)
+  case string.contains(part, contain: "/") {
+    False ->
+      case string.contains(part, contain: "-") {
+        False ->
+          case cron_validator_parse_value(rule, part) {
+            Ok(value) -> Ok(CronExact(value))
+            Error(error) -> Error(error)
+          }
+        True -> {
+          use #(start, end) <- result.map(cron_validator_parse_range(rule, part))
+          CronRange(start, end)
+        }
       }
-    }
-    [base, step_text] if base != "" && step_text != "" -> {
-      use step <- result.try(
-        parse_digits(step_text)
-        |> result.replace_error(CronInvalidStep(rule.field, part)),
-      )
-      use Nil <- result.try(cron_validator_check_step(rule, step, part))
-      cron_validator_parse_step_base(rule, base)
-      |> result.map(CronStep(_, step))
-    }
-    _ -> Error(CronInvalidStep(rule.field, part))
+    True ->
+      case string.split(part, on: "/") {
+        [base, step_text] if base != "" && step_text != "" ->
+          case parse_digits(step_text) {
+            Error(Nil) -> Error(CronInvalidStep(rule.field, part))
+            Ok(step) -> {
+              use Nil <- result.try(cron_validator_check_step(rule, step, part))
+              cron_validator_parse_step_base(rule, base)
+              |> result.map(CronStep(_, step))
+            }
+          }
+        _ -> Error(CronInvalidStep(rule.field, part))
+      }
   }
 }
 
@@ -1612,33 +1671,28 @@ fn cron_validator_parse_step_base(
   rule: CronFieldRule,
   text: String,
 ) -> Result(CronStepBase, CronValidationError) {
-  case text {
-    "*" -> Ok(CronStepAny)
-    _ -> {
-      use base <- result.map(cron_validator_parse_base(rule, text))
-      case base {
-        #(start, Some(end)) -> CronStepRange(start, end)
-        #(value, None) -> CronStepExact(value)
-      }
+  case text == "*", string.contains(text, contain: "-") {
+    True, _ -> Ok(CronStepAny)
+    False, False ->
+      cron_validator_parse_value(rule, text) |> result.map(CronStepExact)
+    False, True -> {
+      use #(start, end) <- result.map(cron_validator_parse_range(rule, text))
+      CronStepRange(start, end)
     }
   }
 }
 
-// Parse a single value, or the start and end of an inclusive range.
-fn cron_validator_parse_base(
+// Parse the start and end of an inclusive range.
+fn cron_validator_parse_range(
   rule: CronFieldRule,
   text: String,
-) -> Result(#(Int, Option(Int)), CronValidationError) {
+) -> Result(#(Int, Int), CronValidationError) {
   case string.split(text, on: "-") {
-    [_] -> {
-      use value <- result.map(cron_validator_parse_value(rule, text))
-      #(value, None)
-    }
     [start_text, end_text] if start_text != "" && end_text != "" -> {
       use start <- result.try(cron_validator_parse_value(rule, start_text))
       use end <- result.try(cron_validator_parse_value(rule, end_text))
       case start <= end {
-        True -> Ok(#(start, Some(end)))
+        True -> Ok(#(start, end))
         False -> Error(CronInvalidRange(field: rule.field, value: text))
       }
     }
@@ -1650,19 +1704,25 @@ fn cron_validator_parse_value(
   rule: CronFieldRule,
   value: String,
 ) -> Result(Int, CronValidationError) {
-  let parsed =
-    parse_digits(value)
-    |> result.lazy_or(fn() { cron_validator_parse_alias(value, rule.aliases) })
-  case parsed {
+  case parse_digits(value) {
     Ok(number) -> cron_validator_ensure_range(rule, number)
     Error(Nil) ->
-      case cron_validator_has_reserved_quartz_syntax(value), rule.aliases {
-        True, _ -> Error(CronUnsupportedSyntax(field: rule.field, value: value))
-        False, NoCronAliases ->
-          Error(CronInvalidNumber(field: rule.field, value: value))
-        False, CronMonthAliases | False, CronDayAliases ->
-          Error(CronInvalidAlias(field: rule.field, value: value))
+      case cron_validator_parse_alias(value, rule.aliases) {
+        Ok(number) -> cron_validator_ensure_range(rule, number)
+        Error(Nil) -> Error(cron_validator_value_error(rule, value))
       }
+  }
+}
+
+fn cron_validator_value_error(
+  rule: CronFieldRule,
+  value: String,
+) -> CronValidationError {
+  case cron_validator_has_reserved_quartz_syntax(value), rule.aliases {
+    True, _ -> CronUnsupportedSyntax(field: rule.field, value: value)
+    False, NoCronAliases -> CronInvalidNumber(field: rule.field, value: value)
+    False, CronMonthAliases | False, CronDayAliases ->
+      CronInvalidAlias(field: rule.field, value: value)
   }
 }
 
@@ -1733,6 +1793,16 @@ fn cron_validator_selector_values(
       items
       |> list.flat_map(cron_validator_item_values(_, min, max))
       |> sorted_unique
+  }
+}
+
+// `list.contains` works on any type, so on JavaScript it calls the generic
+// equality for each element. Here the compiler emits a number comparison.
+fn contains_int(values: List(Int), value: Int) -> Bool {
+  case values {
+    [] -> False
+    [first, ..] if first == value -> True
+    [_, ..rest] -> contains_int(rest, value)
   }
 }
 
@@ -1895,7 +1965,7 @@ fn cron_evaluator_matches(plan plan: CronPlan, at at: DateTime) -> Bool {
 fn cron_evaluator_int_set_contains(int_set: CronSelection, value: Int) -> Bool {
   case int_set {
     AnyCronValue(min:, max:) -> value >= min && value <= max
-    SelectedCronValues(values) -> list.contains(values, value)
+    SelectedCronValues(values) -> contains_int(values, value)
   }
 }
 
@@ -2506,40 +2576,39 @@ fn rrule_validator_check_int(
 /// Render the validated rule as a canonical RRULE string.
 pub fn rrule_to_string(spec spec: RecurrenceRule) -> String {
   let end_condition = case spec.end_condition {
-    Forever -> None
-    Count(count) -> Some("COUNT=" <> int.to_string(count))
-    Until(until) -> Some("UNTIL=" <> rrule_validator_until_to_string(until))
+    Forever -> ""
+    Count(count) -> ";COUNT=" <> int.to_string(count)
+    Until(until) -> ";UNTIL=" <> rrule_validator_until_to_string(until)
   }
   let interval = case spec.interval {
-    1 -> None
-    interval -> Some("INTERVAL=" <> int.to_string(interval))
+    1 -> ""
+    interval -> ";INTERVAL=" <> int.to_string(interval)
   }
-  let part = rrule_validator_list_part
-  [
-    Some("FREQ=" <> rrule_validator_frequency_to_string(spec.frequency)),
-    end_condition,
-    interval,
-    rrule_validator_list_part(
-      "BYDAY",
-      spec.by_day,
-      rrule_validator_weekday_specifier_to_string,
-    ),
-    part("BYMONTH", spec.by_month, int.to_string),
-    part("BYMONTHDAY", spec.by_month_day, int.to_string),
-    part("BYHOUR", spec.by_hour, int.to_string),
-    part("BYMINUTE", spec.by_minute, int.to_string),
-  ]
-  |> option.values
-  |> string.join(with: ";")
+  "FREQ="
+  <> rrule_validator_frequency_to_string(spec.frequency)
+  <> end_condition
+  <> interval
+  <> rrule_validator_list_part(
+    ";BYDAY=",
+    spec.by_day,
+    rrule_validator_weekday_specifier_to_string,
+  )
+  <> rrule_validator_list_part(";BYMONTH=", spec.by_month, int.to_string)
+  <> rrule_validator_list_part(";BYMONTHDAY=", spec.by_month_day, int.to_string)
+  <> rrule_validator_list_part(";BYHOUR=", spec.by_hour, int.to_string)
+  <> rrule_validator_list_part(";BYMINUTE=", spec.by_minute, int.to_string)
 }
 
 fn rrule_validator_list_part(
-  name: String,
+  prefix: String,
   values: Option(List(a)),
   to_string: fn(a) -> String,
-) -> Option(String) {
-  use values <- option.map(values)
-  name <> "=" <> string.join(list.map(values, to_string), with: ",")
+) -> String {
+  case values {
+    None -> ""
+    Some(values) ->
+      prefix <> string.join(list.map(values, to_string), with: ",")
+  }
 }
 
 fn rrule_validator_empty_partial_rule() -> PartialRecurrenceRule {
@@ -2773,24 +2842,49 @@ fn rrule_validator_parse_int_list(
   max: Int,
   reject_zero: Bool,
 ) -> Result(List(Int), RruleValidationError) {
-  use items <- result.try(
-    split_nonempty(value, on: ",")
-    |> result.replace_error(RruleInvalidList(part: part, value: value)),
-  )
-  list.try_map(items, fn(item) {
-    // Only BYMONTHDAY, the list that rejects zero, has signed values.
-    let parsed = case reject_zero {
-      True -> int.parse(item)
-      False -> parse_digits(item)
+  case split_nonempty(value, on: ",") {
+    Error(Nil) -> Error(RruleInvalidList(part: part, value: value))
+    Ok(items) ->
+      rrule_validator_parse_int_items(items, part, min, max, reject_zero, [])
+  }
+}
+
+fn rrule_validator_parse_int_items(
+  items: List(String),
+  part: RulePart,
+  min: Int,
+  max: Int,
+  reject_zero: Bool,
+  acc: List(Int),
+) -> Result(List(Int), RruleValidationError) {
+  case items {
+    [] -> Ok(sorted_unique(acc))
+    [item, ..rest] -> {
+      // Only BYMONTHDAY, the list that rejects zero, has signed values.
+      let parsed = case reject_zero {
+        True -> int.parse(item)
+        False -> parse_digits(item)
+      }
+      case parsed {
+        Error(Nil) -> Error(RruleInvalidNumber(part: part, value: item))
+        Ok(number) ->
+          case
+            rrule_validator_check_int(part, number, item, min, max, reject_zero)
+          {
+            Error(error) -> Error(error)
+            Ok(Nil) ->
+              rrule_validator_parse_int_items(
+                rest,
+                part,
+                min,
+                max,
+                reject_zero,
+                [number, ..acc],
+              )
+          }
+      }
     }
-    use number <- result.try(result.replace_error(
-      parsed,
-      RruleInvalidNumber(part: part, value: item),
-    ))
-    rrule_validator_check_int(part, number, item, min, max, reject_zero)
-    |> result.replace(number)
-  })
-  |> result.map(sorted_unique)
+  }
 }
 
 fn rrule_validator_parse_weekday_specifiers(
@@ -3020,19 +3114,34 @@ fn rrule_evaluator_day_matches(
 ) -> Bool {
   let month_matches = case plan.by_month {
     None -> True
-    Some(values) -> list.contains(values, calendar.month_to_int(date.month))
+    Some(values) -> contains_int(values, calendar.month_to_int(date.month))
   }
   month_matches
   && rrule_evaluator_month_day_matches(plan.by_month_day, date)
   && rrule_evaluator_weekday_matches(plan, date)
 }
 
+fn rrule_evaluator_within_until(
+  end_condition: EndCondition,
+  at: DateTime,
+) -> Bool {
+  case end_condition {
+    Until(UntilDate(date)) ->
+      internal_calendar_less_or_equal(
+        at,
+        DateTime(date:, time: civil_time(hour: 23, minute: 59, second: 59)),
+      )
+    Until(UntilDateTime(limit)) -> internal_calendar_less_or_equal(at, limit)
+    Forever | Count(_) -> True
+  }
+}
+
 fn rrule_evaluator_base_match(plan: RecurrencePlan, at: DateTime) -> Bool {
   recurrence_period_remainder(plan, at) == 0
   && rrule_evaluator_day_matches(plan, at.date)
-  && list.contains(plan.by_hour, at.time.hours)
-  && list.contains(plan.by_minute, at.time.minutes)
-  && list.contains(plan.seconds, at.time.seconds)
+  && contains_int(plan.by_hour, at.time.hours)
+  && contains_int(plan.by_minute, at.time.minutes)
+  && contains_int(plan.seconds, at.time.seconds)
 }
 
 fn rrule_evaluator_month_day_matches(
@@ -3731,8 +3840,11 @@ fn ical_validator_find_value(
   props: List(IcalRawProperty),
   name: String,
 ) -> Option(String) {
-  ical_validator_find_prop(props, name)
-  |> option.map(fn(prop) { prop.raw_value })
+  case props {
+    [] -> None
+    [prop, ..] if prop.name == name -> Some(prop.raw_value)
+    [_, ..rest] -> ical_validator_find_value(rest, name)
+  }
 }
 
 fn ical_validator_find_prop(
@@ -3791,7 +3903,7 @@ fn ical_validator_collect_x_properties(
 fn ical_validator_categories_of(
   props: List(IcalRawProperty),
 ) -> Result(List(#(String, PropertyForm)), IcalError) {
-  ical_repeated_parsed(props, "CATEGORIES", ical_validator_split_text_list)
+  ical_repeated_parsed(props, "CATEGORIES", ical_validator_split_text_list, [])
 }
 
 fn ical_validator_split_text_list(
@@ -3889,7 +4001,12 @@ fn ical_validator_parse_datetime_list_prop(
   props: List(IcalRawProperty),
   name: String,
 ) -> Result(List(#(DateTime, PropertyForm)), IcalError) {
-  ical_repeated_parsed(props, name, ical_validator_parse_datetime_list(name, _))
+  ical_repeated_parsed(
+    props,
+    name,
+    ical_validator_parse_datetime_list(name, _),
+    [],
+  )
 }
 
 fn ical_validator_parse_datetime_list(
@@ -5205,11 +5322,8 @@ fn ical_emitter_component(
   kind: String,
   content: List(List(IcalEmission)),
 ) -> List(IcalEmission) {
-  list.flatten([
-    [IcalLine("BEGIN:" <> kind)],
-    list.flatten(content),
-    [IcalLine("END:" <> kind)],
-  ])
+  let end = [[IcalLine("END:" <> kind)]]
+  list.flatten([[IcalLine("BEGIN:" <> kind)], ..list.append(content, end)])
 }
 
 fn ical_emitter_render_x_properties(
@@ -6386,14 +6500,19 @@ pub fn diff_snapshots(
     filesystem_diff_renames_suppressed_paths(renames, current)
 
   filesystem_diff_path_union(previous, current)
-  |> list.filter(fn(key) { !set.contains(suppressed_old_paths, key) })
-  |> list.filter_map(filesystem_diff_build_event_for(
-    _,
-    previous,
-    current,
-    renames,
-    observing,
-  ))
+  |> list.filter_map(fn(key) {
+    case set.contains(suppressed_old_paths, key) {
+      True -> Error(Nil)
+      False ->
+        filesystem_diff_build_event_for(
+          key,
+          previous,
+          current,
+          renames,
+          observing,
+        )
+    }
+  })
   |> list.sort(fn(a, b) { string.compare(a.path.value, b.path.value) })
 }
 
@@ -7441,26 +7560,38 @@ fn ical_repeated_values(
   props: List(IcalRawProperty),
   name: String,
 ) -> List(#(String, PropertyForm)) {
-  props
-  |> list.filter(fn(prop) { prop.name == name })
-  |> list.map(fn(prop) {
-    #(
-      prop.raw_value,
-      PropertyForm(..ical_validator_utc_form, parameters: prop.parameters),
-    )
-  })
-  |> list.reverse
+  use values, prop <- list.fold(props, [])
+  case prop.name == name {
+    False -> values
+    True -> [
+      #(
+        prop.raw_value,
+        PropertyForm(..ical_validator_utc_form, parameters: prop.parameters),
+      ),
+      ..values
+    ]
+  }
 }
 
 fn ical_repeated_parsed(
   props: List(IcalRawProperty),
   name: String,
   parse: fn(String) -> Result(List(a), IcalError),
+  values_rev: List(#(a, PropertyForm)),
 ) -> Result(List(#(a, PropertyForm)), IcalError) {
-  props
-  |> list.filter(fn(prop) { prop.name == name })
-  |> list.try_map(ical_parse_repeated_property(_, parse))
-  |> result.map(fn(pairs) { pairs |> list.flatten |> list.reverse })
+  case props {
+    [] -> Ok(values_rev)
+    [prop, ..rest] if prop.name != name ->
+      ical_repeated_parsed(rest, name, parse, values_rev)
+    [prop, ..rest] ->
+      case ical_parse_repeated_property(prop, parse) {
+        Error(error) -> Error(error)
+        Ok(pairs) -> {
+          let values_rev = list.append(list.reverse(pairs), values_rev)
+          ical_repeated_parsed(rest, name, parse, values_rev)
+        }
+      }
+  }
 }
 
 fn ical_repeated_in_order(values_rev: List(#(a, form))) -> List(a) {
@@ -7510,7 +7641,7 @@ fn recurrence_matches(
 
   case
     internal_calendar_less_than(raw, plan.anchor)
-    || recurrence_after_until(plan, civil_position(raw))
+    || !rrule_evaluator_within_until(plan.end_condition, raw)
     || !rrule_evaluator_base_match(plan, raw)
   {
     True -> Ok(False)
