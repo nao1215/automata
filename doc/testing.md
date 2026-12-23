@@ -36,19 +36,20 @@ Regression reproduction uses external child-process timeouts for old implementat
 
 `gleam run -m metamon/mutation` changes one operator, `!` or boolean literal in a module under `src/` at a time and runs `gleam test --target erlang` on each change. `.github/workflows/mutation.yml` mutates the modules a pull request or push changes and fails on a survivor that `doc/mutation/baseline.json` does not list; the weekly run mutates every module. `just mutation` runs it locally and `just mutation-record` records the baseline. The score is (killed + timed out) / (killed + timed out + lived). Some mutants loop forever and allocate without end; since metamon 0.18.0 a test process that grows past 1 GiB is killed and the mutant counts as killed.
 
-The first run (2026-11-27) scored 73.4% with 178 survivors. Tests were then added for retry caps, jitter against an independent Xorshift32 model and delay overflow at the safe-integer limit; iCalendar date and time components at their bounds, folding at exactly 75 octets and at UTF-8 boundaries, physical line numbers, the VALUE parameter and local DTSTART in a VTIMEZONE; cron field separators, single-value ranges, step spans, the value 7 outside day of week and missing operands; RRULE ordinal weekdays, extreme negative ordinals, UNTIL in year 9999, month 0, empty parts, COUNT with an exclusive boundary, intervals and occurrences across the 400-year Gregorian cycle and sub-daily phases, with expected values from python-dateutil; and daily steps through a leap year. The score rose to 89.8%. The 68 survivors left give the same results on Erlang, apart from the last group:
+The first run (2026-11-27) scored 73.4% with 178 survivors. Tests were then added for retry caps, jitter against an independent Xorshift32 model and delay overflow at the safe-integer limit; iCalendar date and time components at their bounds, folding at exactly 75 octets and at UTF-8 boundaries, physical line numbers, the VALUE parameter and local DTSTART in a VTIMEZONE; cron field separators, single-value ranges, step spans, the value 7 outside day of week and missing operands; RRULE ordinal weekdays, extreme negative ordinals, UNTIL in year 9999, month 0, empty parts, COUNT with an exclusive boundary, intervals and occurrences across the 400-year Gregorian cycle and sub-daily phases, with expected values from python-dateutil; and daily steps through a leap year. The score rose to 89.8%.
 
-- Code for JavaScript only (25): the exact-integer and year-joining checks of the civil calendar, which only matter where integers are doubles, and an error `civil_datetime` never returns on Erlang.
-- Branches that earlier checks rule out, or results nobody reads (12): content hashes compared only when both exist, day and ordinal 0 rejected by validation, a week-start flag never read after parsing, a `None` the caller discards, deleting a missing key, and periods longer than a day that always start at second 0.
-- Boundaries where both branches agree (7): a delay exactly at its cap, a modulo of 1, values already inside their field, leap-year checks repeated by an earlier pass, and seconds that are normalised anyway.
+After the internal cleanup of 2026-12-23 the score is 90.6% with 52 survivors. On Erlang they give the same results, except when a search runs out of its work limit at that exact step or a COUNT query spans 280 million years or more:
+
+- Code for JavaScript only (24): the exact-integer and year-joining checks of the civil calendar, which only matter where integers are doubles.
+- Branches that earlier checks rule out, or changes with no effect (5): a relative path without segments, day and ordinal 0 rejected by validation, deleting a missing key, and periods longer than a day that always start at second 0.
+- Boundaries where both branches agree (4): a delay exactly at its cap, a modulo of 1, values already inside their field, and seconds that are normalised anyway.
 - Shortcuts that only change the amount of work (13): the fixed-step fast path, early cut-offs in the time search, an over-counted COUNT that still reaches its limit, the skip-ahead guard, and one unit of the search budget.
-- Stop conditions another check repeats (9): extra empty periods scanned before UNTIL stops the search, and the guard against crons that never fire, which validation already rejects.
-- Mutants that recurse without end in the cron range builders (2): the tests kill them, but the test run is cut short in a way the runner counts as passing, so they are recorded as survivors.
+- Stop conditions another check repeats (6): extra empty periods scanned before UNTIL or the calendar cycle stops the search, and one extra day before a cron search gives up.
 
 <!-- mutation:start -->
 | Module | Killed | Lived | Timed out | Score |
 |---|---:|---:|---:|---:|
-| `automata` | 597 | 67 | 2 | 89.9% |
+| `automata` | 499 | 51 | 0 | 90.7% |
 | `automata/retry/internal/prng` | 1 | 1 | 0 | 50.0% |
-| all | 598 | 68 | 2 | 89.8% |
+| all | 500 | 52 | 0 | 90.6% |
 <!-- mutation:end -->
