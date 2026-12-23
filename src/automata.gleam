@@ -5941,22 +5941,15 @@ fn ical_lexer_fold_lines(
   case physical_lines {
     [] -> list.reverse(acc)
     [first, ..rest] -> {
-      let is_continuation =
-        string.starts_with(first, " ") || string.starts_with(first, "\t")
-      let acc = case is_continuation, acc {
-        True, [previous, ..tail] -> [
-          LogicalLine(
-            ..previous,
-            text: previous.text <> string.drop_start(first, 1),
-          ),
-          ..tail
-        ]
+      let acc = case first, acc {
+        // Remove the space alone, not the grapheme it forms with a combining
+        // character after it.
+        " " <> continued, [previous, ..tail]
+        | "\t" <> continued, [previous, ..tail]
+        -> [LogicalLine(..previous, text: previous.text <> continued), ..tail]
         // A continuation with nothing before it is outside the RFC grammar;
         // keep it as a line of its own.
-        True, [] | False, _ -> [
-          LogicalLine(text: first, line: current_line),
-          ..acc
-        ]
+        _, _ -> [LogicalLine(text: first, line: current_line), ..acc]
       }
       ical_lexer_fold_lines(rest, current_line + 1, acc)
     }

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ical_parse` keeps a combining character at the start of a folded line. A long summary with accents, joined emoji or variation selectors now survives `ical_encode` and `ical_parse` unchanged.
+
 ## [0.15.0] - 2026-11-23
 
 ### Changed

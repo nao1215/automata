@@ -1427,3 +1427,41 @@ pub fn raw_text_prodid_round_trips_escapes_test() {
     assert starting_with(encoded_lines(ics), "PRODID") == ["PRODID:" <> prod_id]
   })
 }
+
+fn round_trip_summary(text: String) -> option.Option(String) {
+  let event =
+    a.ical_new_event(uid: "u", dtstamp: stamp()) |> a.ical_with_summary(text)
+  let wire =
+    a.ical_new_calendar(version: "2.0", prod_id: "p")
+    |> a.ical_add_event(event)
+    |> encode_calendar
+  let assert Ok(cal) = a.ical_parse(wire)
+  let assert [parsed] = a.ical_events(cal)
+  a.ical_event_summary(parsed)
+}
+
+pub fn fold_before_combining_character_round_trips_test() {
+  // The line is folded after 75 octets, which can fall between a letter and
+  // its combining mark. Unfolding removes the inserted space only.
+  let lengths =
+    list.index_map(list.repeat(Nil, 21), fn(_, index) { 60 + index })
+  list.each(lengths, fn(length) {
+    list.each(["\u{0301}", "\u{200D}\u{1F469}", "\u{FE0F}"], fn(mark) {
+      let text = string.repeat("a", length) <> mark <> "b"
+      assert round_trip_summary(text) == Some(text)
+    })
+  })
+  let text = string.repeat("e\u{0301}", 200)
+  assert round_trip_summary(text) == Some(text)
+}
+
+pub fn unfold_removes_one_space_or_tab_before_combining_character_test() {
+  list.each([" ", "\t"], fn(space) {
+    let assert Ok(cal) =
+      wrap_event(["SUMMARY:e"])
+      |> string.replace("SUMMARY:e", "SUMMARY:e\r\n" <> space <> "\u{0301}  x")
+      |> a.ical_parse
+    let assert [event] = a.ical_events(cal)
+    assert a.ical_event_summary(event) == Some("e\u{0301}  x")
+  })
+}
